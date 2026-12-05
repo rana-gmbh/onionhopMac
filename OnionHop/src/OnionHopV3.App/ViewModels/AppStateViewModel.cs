@@ -176,6 +176,7 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         nameof(BlockSiteCategories),
         nameof(SelectedLanguage),
         nameof(SelectedAccentColor),
+        nameof(SelectedTextScale),
         nameof(SelectedTorEngineMode),
         nameof(SelectedRelayRefreshInterval),
         nameof(SelectedUpdateChannel),
@@ -1729,6 +1730,7 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         }
 
         var baseOptions = BuildConnectOptions();
+        _lastSmartConnectCheckFailed = false;
         BeginConnectionPreparation(SmartConnectEnabled);
 
         try
@@ -1789,13 +1791,26 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
 
                 if (IsConnected)
                 {
-                    // Remember the winning transport for this network so the next connect leads with it.
-                    if (SmartConnectEnabled)
+                    if (!SmartConnectEnabled)
                     {
-                        _smartConnectSession.RecordAttempt(strategy, attemptClock.Elapsed);
+                        break;
                     }
 
-                    break;
+                    // Connected is not the same as usable: on a network that throttles Tor, Tor can
+                    // finish bootstrapping while almost nothing gets through (#98). Check before
+                    // remembering this strategy as the one to lead with on this network.
+                    var isLastStrategy = index >= strategies.Count - 1;
+                    var carriesTraffic = await VerifySmartConnectTrafficAsync(isLastStrategy, _connectCts.Token);
+
+                    // Remember the winning transport for this network so the next connect leads with it.
+                    _smartConnectSession.RecordAttempt(strategy, attemptClock.Elapsed, carriesTraffic);
+                    if (carriesTraffic || isLastStrategy)
+                    {
+                        break;
+                    }
+
+                    await _client.DisconnectAsync();
+                    continue;
                 }
 
                 if (SmartConnectEnabled && !_connectCts.IsCancellationRequested)
@@ -1814,12 +1829,17 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
                 }
             }
 
-            if (SmartConnectEnabled && !IsConnected && !_connectCts.IsCancellationRequested)
+            if (SmartConnectEnabled && !_connectCts.IsCancellationRequested &&
+                (!IsConnected || _lastSmartConnectCheckFailed))
             {
                 // Everything failed - whatever we remembered for this network no longer works
-                // (censors move), so forget it and re-derive fresh next time.
+                // (censors move), so forget it and re-derive fresh next time. That includes a last
+                // strategy that connected but carried almost no traffic and was kept for lack of others.
                 _smartConnectSession.RecordAllFailed();
-                StatusMessage = "Smart Connect exhausted all fallback strategies. Try manual settings if needed.";
+                if (!IsConnected)
+                {
+                    StatusMessage = "Smart Connect exhausted all fallback strategies. Try manual settings if needed.";
+                }
             }
         }
         catch (OperationCanceledException)
@@ -1880,6 +1900,48 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         }
 
         return $"Connection failed: {firstLine}";
+    }
+
+    // Whether the last Smart Connect traffic check failed, so a connection kept only because no other
+    // strategy was left still counts as "everything failed" for the network memory.
+    private bool _lastSmartConnectCheckFailed;
+
+    /// <summary>
+    /// Runs Smart Connect's traffic check on the connection the attempt just made (#98). The connect is
+    /// still in progress meanwhile, so Cancel stays available; canceling disconnects again.
+    /// </summary>
+    private async Task<bool> VerifySmartConnectTrafficAsync(bool isLastStrategy, CancellationToken token)
+    {
+        _lastSmartConnectCheckFailed = false;
+        var connectedMessage = StatusMessage;
+        StatusMessage = "Smart Connect is checking that traffic gets through Tor...";
+        try
+        {
+            var carriesTraffic = await _smartConnectSession.VerifyTrafficAsync(
+                isLastStrategy,
+                AppendLog,
+                message =>
+                {
+                    AppendLog(message);
+                    if (isLastStrategy)
+                    {
+                        StatusMessage = "Connected, but very little gets through Tor on this network. See the Logs tab.";
+                    }
+                },
+                token);
+            _lastSmartConnectCheckFailed = !carriesTraffic;
+            if (carriesTraffic && StatusMessage == "Smart Connect is checking that traffic gets through Tor...")
+            {
+                StatusMessage = connectedMessage;
+            }
+
+            return carriesTraffic;
+        }
+        catch (OperationCanceledException)
+        {
+            await _client.DisconnectAsync();
+            throw;
+        }
     }
 
     private void BeginConnectionPreparation(bool smartConnect)
@@ -3068,6 +3130,7 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         };
 
         ApplyV3ThemeResources();
+        ApplyTextScale();
     }
 
     private void RefreshLanguageOptions()
@@ -3192,6 +3255,7 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         SelectedHardwareAccelerationModeOption = PickOption(TorOptionModeOptions, HardwareAccelerationMode);
         SelectedConnectionPaddingModeOption = PickOption(ConnectionPaddingModeOptions, ConnectionPaddingMode);
         SelectedAccentColorOption = PickOption(AccentColorOptions, SelectedAccentColor);
+        SelectedTextScaleOption = PickOption(TextScaleOptions, SelectedTextScale);
         SelectedTorEngineOption = PickOption(TorEngineOptions, SelectedTorEngineMode);
         SelectedRelayRefreshIntervalOption = PickOption(RelayRefreshIntervalOptions, SelectedRelayRefreshInterval);
         SelectedUpdateChannelOption = PickOption(UpdateChannelOptions, SelectedUpdateChannel);
