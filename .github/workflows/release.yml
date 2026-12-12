@@ -181,14 +181,14 @@ jobs:
           # Pinned to the version OnionHop's tunnel configs are tested against, with the SHA-256s the
           # app pins (DependencyManager.SingBoxVersion in OnionHopV3.Core): "latest" put a sing-box the
           # configs were never run with into the DMGs.
-          SING_BOX_VERSION=1.14.4
+          SING_BOX_VERSION=1.14.9
           mkdir -p build/macos-vpn /tmp/sb-amd64 /tmp/sb-arm64
 
           BASE="https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}"
           curl -fsSL "$BASE-darwin-amd64.tar.gz" -o /tmp/sb-amd64.tar.gz
           curl -fsSL "$BASE-darwin-arm64.tar.gz" -o /tmp/sb-arm64.tar.gz
-          echo "eae86b9b033bba50b7c44ab719e4bfac0aca05efd28483390ed3aa510f32db25  /tmp/sb-amd64.tar.gz" | shasum -a 256 -c -
-          echo "0d8c7f5ed5d587b0f1a5e9772a708ec3bfa4ac4c9329604b01d8d9c2ba406838  /tmp/sb-arm64.tar.gz" | shasum -a 256 -c -
+          echo "fd04b6a862e146e63d0669d2f94d390e128023a6a0290f25a16f243457d1a4c6  /tmp/sb-amd64.tar.gz" | shasum -a 256 -c -
+          echo "eabde74438348b7e4566515eb76a7b575578fd38578189ecbd98586e50c462b5  /tmp/sb-arm64.tar.gz" | shasum -a 256 -c -
           tar -xzf /tmp/sb-amd64.tar.gz -C /tmp/sb-amd64
           tar -xzf /tmp/sb-arm64.tar.gz -C /tmp/sb-arm64
 
