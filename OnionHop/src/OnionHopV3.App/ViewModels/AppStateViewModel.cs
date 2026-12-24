@@ -30,9 +30,6 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
     private const string DefaultAllowedPorts = "80,443";
     private const string DefaultConnectedPageUrl = "https://check.torproject.org/";
     private const string DefaultDisconnectedPageUrl = "https://support.torproject.org/";
-    private const string UpdateApiUrl = "https://api.github.com/repos/center2055/OnionHop/releases/latest";
-    private const string UpdatePreviewApiUrl = "https://api.github.com/repos/center2055/OnionHop/releases?per_page=20";
-    private const string UpdateReleasesPageUrl = "https://github.com/center2055/OnionHop/releases/latest";
     private const int MaxBufferedLogEntries = 6000;
     private const int LogFlushBatchPerQueue = 200;
 
@@ -99,7 +96,10 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         ["Default settings restored."] = "Status.DefaultsRestored",
         ["Standardeinstellungen wiederhergestellt."] = "Status.DefaultsRestored",
         ["Checking components..."] = "Status.CheckingComponents",
-        ["Komponenten werden geprüft..."] = "Status.CheckingComponents"
+        ["Komponenten werden geprüft..."] = "Status.CheckingComponents",
+        [OnionHopClient.DnsRuleLeftMessage] = "Status.DnsRuleLeft",
+        [OnionHopClient.DnsRuleRemovedMessage] = "Status.DnsRuleRemoved",
+        [OnionHopClient.TunnelLeftMessage] = "Status.TunnelLeft"
     };
 
     private static readonly HashSet<string> SettingsProperties = new(StringComparer.Ordinal)
@@ -180,6 +180,8 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         nameof(SelectedTorEngineMode),
         nameof(SelectedRelayRefreshInterval),
         nameof(SelectedUpdateChannel),
+        nameof(LatestReleaseTag),
+        nameof(HiddenReleaseTag),
         nameof(ClearSessionDataOnDisconnect),
         nameof(DnsLeakProtectionEnabled),
         nameof(ClipboardProtectionEnabled),
@@ -420,7 +422,7 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
 
     [ObservableProperty] private bool _useTorBridges;
     [ObservableProperty] private bool _useCensoredMode;
-    [ObservableProperty] private string _selectedBridgeType = "obfs4";
+    [ObservableProperty] private string _selectedBridgeType = BridgeTypeAutomatic;
     [ObservableProperty] private string _bridgeSourceMode = BridgeSourceAuto;
     [ObservableProperty] private string _customBridges = string.Empty;
     [ObservableProperty] private string _customSniHosts = string.Empty;
@@ -530,7 +532,9 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
     [ObservableProperty] private bool _startWithWindows;
     [ObservableProperty] private bool _startMinimized;
     [ObservableProperty] private bool _minimizeToTray;
-    [ObservableProperty] private bool _autoUpdate;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowUpdateNotice))]
+    private bool _autoUpdate = true;
     [ObservableProperty] private string _themeMode = ThemeModeSystem;
     [ObservableProperty] private bool _isDarkMode;
     [ObservableProperty] private bool _useNativeTheme;
@@ -1491,6 +1495,11 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         Dispatcher.UIThread.Post(StartSpeedMonitor);
         Dispatcher.UIThread.Post(StartIpAutoRefresh);
 
+        if (StartWithWindows)
+        {
+            LinuxAutoStartService.RepairIfBroken(StartMinimized, AppendLog);
+        }
+
         CurrentIp = LocalizationService.Get("Status.Resolving");
         _ = Task.Run(async () =>
         {
@@ -1522,9 +1531,13 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         {
             try
             {
+                _client.EndTunnelLeftByCrash(KillSwitchEnabled && CanUseKillSwitch);
+                _client.ClearLeftoverSystemProxy();
+
                 // A kill switch block survives an app restart on purpose. Find it first, so the Home
                 // page can offer to lift it rather than connecting just failing behind it.
                 await _client.DetectKillSwitchLeftOnAsync().ConfigureAwait(false);
+                await _client.RemoveLeftoverDnsRuleAsync(mayAskForPermission: false).ConfigureAwait(false);
                 await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
                 await _client.RefreshIpAsync(updateStatusMessage: false, CancellationToken.None).ConfigureAwait(false);
             }
@@ -1588,6 +1601,8 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
 
         return Task.CompletedTask;
     }
+
+    public void RestoreSystemProxy() => _client.RestoreSystemProxy();
 
     public void Dispose()
     {
@@ -1737,6 +1752,10 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
 
         try
         {
+            // Whatever this session uses, it is the moment the user expects a permission prompt.
+            await _client.EndLeftoverTunnelAsync();
+            await _client.RemoveLeftoverDnsRuleAsync(mayAskForPermission: true);
+
             UpdatePreparationStatus(
                 SmartConnectEnabled
                     ? "Smart Connect is analyzing the network and preparing the best route..."
@@ -1748,7 +1767,7 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
                 _connectCts.Token.ThrowIfCancellationRequested();
 
                 var strategy = strategies[index];
-                var attemptOptions = strategy.Options;
+                var attemptOptions = OnionHopClient.WithoutUnansweredDns(strategy.Options, index == 0 ? AppendLog : _ => { });
 
                 UpdatePreparationStatus(
                     SmartConnectEnabled
@@ -1808,11 +1827,26 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
                     _smartConnectSession.RecordAttempt(strategy, attemptClock.Elapsed, carriesTraffic);
                     if (carriesTraffic || isLastStrategy)
                     {
+                        // Last, so it is what Latest activity on Home shows. A warning that hardly
+                        // anything gets through matters more and stays there.
+                        if (carriesTraffic &&
+                            SmartConnectAdvisor.DescribeChosenBridgeFallback(baseOptions, strategy) is { } fallbackNote)
+                        {
+                            AppendLog(fallbackNote);
+                        }
+
                         break;
                     }
 
                     await _client.DisconnectAsync();
                     continue;
+                }
+
+                if (_client.PinnedExitUnavailable)
+                {
+                    // Another way into Tor does not bring the relay back, and this says nothing about
+                    // the network: stop here and leave Smart Connect's memory alone.
+                    return;
                 }
 
                 if (SmartConnectEnabled && !_connectCts.IsCancellationRequested)
@@ -2059,13 +2093,16 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         await _client.DisconnectAsync();
     }
 
-    // Runtime state for the "System Proxy ON/OFF" toggle. SystemProxyEnabled reflects whether
-    // the system proxy currently points at Tor; CanToggleSystemProxy gates the button so it only
-    // shows when toggling is meaningful (connected, Proxy Mode, system scope). Both are synced
-    // from the client in ApplyClientStatus and are NOT persisted settings.
+    // Saved, and what the next connect in Proxy Mode does. Only the user's click changes it.
+    private readonly SystemProxyWish _systemProxyWish = new();
+
+    // What the "System Proxy ON/OFF" toggle shows. While connected SystemProxyEnabled reflects whether
+    // the system proxy currently points at Tor, otherwise the wish above; CanToggleSystemProxy gates
+    // the button so it only shows when toggling is meaningful (connected, Proxy Mode, system scope).
+    // Both are synced from the client in ApplyClientStatus and are NOT persisted settings.
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(SystemProxyButtonText))]
-    private bool _systemProxyEnabled;
+    private bool _systemProxyEnabled = true; // As SystemProxyWish.Wanted: without a settings file nothing is loaded.
     [ObservableProperty] private bool _canToggleSystemProxy;
 
     public string SystemProxyButtonText => SystemProxyEnabled
@@ -2090,6 +2127,9 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         return _client.CanToggleSystemProxy || (!IsConnected && !IsConnecting);
     }
 
+    private void SyncSystemProxySwitch() =>
+        SystemProxyEnabled = _systemProxyWish.Shown(IsConnected, _client.IsSystemProxyEnabled);
+
     [RelayCommand]
     private void ToggleSystemProxy()
     {
@@ -2101,16 +2141,19 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         if (_client.CanToggleSystemProxy)
         {
             // Connected in a system-scope Proxy Mode: flip the live OS proxy without touching Tor.
-            _client.SetSystemProxyEnabled(!_client.IsSystemProxyEnabled);
-            SystemProxyEnabled = _client.IsSystemProxyEnabled;
+            _systemProxyWish.Wanted = !_client.IsSystemProxyEnabled;
+            _client.SetSystemProxyEnabled(_systemProxyWish.Wanted);
         }
         else
         {
             // Disconnected (or not live-toggleable): record the desired post-connect behavior. It is
             // applied on the next connect via OnionHopConnectOptions.ApplySystemProxyOnConnect.
-            SystemProxyEnabled = !SystemProxyEnabled;
+            _systemProxyWish.Wanted = !_systemProxyWish.Wanted;
         }
 
+        // The click has already moved the switch. Going through the wish moves it back where nothing could be set.
+        SystemProxyEnabled = _systemProxyWish.Wanted;
+        SyncSystemProxySwitch();
         SaveSettings();
         CanToggleSystemProxy = ComputeCanToggleSystemProxy();
     }
@@ -2302,7 +2345,7 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
             AutoConnect = false;
             AutoStartMode = AutoStartModeOff;
             MinimizeToTray = false;
-            AutoUpdate = false;
+            AutoUpdate = true;
 
             KillSwitchEnabled = false;
             UseHybridRouting = false;
@@ -2317,9 +2360,9 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
 
             UseTorBridges = false;
             UseCensoredMode = false;
-            SelectedBridgeType = "obfs4";
+            SelectedBridgeType = BridgeTypeAutomatic;
             BridgeSourceMode = BridgeSourceAuto;
-            CustomBridges = string.Empty;
+            EmptyOwnBridgeList();
             CustomSniHosts = string.Empty;
             UseSnowflakeAmp = false;
             SnowflakeAmpCache = string.Empty;
@@ -2338,6 +2381,8 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
             CustomDohHost = string.Empty;
             CustomDohPath = "/dns-query";
             ProxyScopeMode = ProxyScopeSystem;
+            _systemProxyWish.Wanted = true;
+            SyncSystemProxySwitch();
             PreferredSocksPort = OnionHopConnectOptions.DefaultSocksPort.ToString();
             PreferredHttpPort = OnionHopConnectOptions.DefaultHttpPort.ToString();
             AllowLanProxyAccess = false;
@@ -2389,25 +2434,37 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         StatusMessage = LocalizationService.Get("Status.DefaultsRestored");
     }
 
+    // Private bridges exist nowhere else, so they go into the saved library, or stay if that cannot be written.
+    internal void EmptyOwnBridgeList()
+    {
+        var notKept = new SavedBridgeStore().KeepReplacedBridges(CustomBridges, [], out var kept);
+        CustomBridges = string.Join(Environment.NewLine, notKept);
+        if (kept > 0)
+        {
+            AppendLog($"Restore defaults: kept {kept} bridge(s) of your own list in the saved library.");
+        }
+    }
+
     private bool TryValidateConnectInputs(out string error)
     {
         error = string.Empty;
 
-        if (!SmartConnectEnabled && IsManualExitNodeFingerprintSet && !ExitFingerprintRegex.IsMatch(ExitNodeFingerprint))
+        // Smart Connect passes pinned relays on to Tor too, so a broken one is caught either way.
+        if (IsManualExitNodeFingerprintSet && !ExitFingerprintRegex.IsMatch(ExitNodeFingerprint))
         {
-            error = "Manual exit fingerprint must be exactly 40 hexadecimal characters.";
+            error = "Manual exit fingerprint must be exactly 40 hexadecimal characters. Correct or clear it under Settings, Advanced.";
             return false;
         }
 
-        if (!SmartConnectEnabled && IsManualEntryNodeFingerprintSet && !ExitFingerprintRegex.IsMatch(EntryNodeFingerprint))
+        if (IsManualEntryNodeFingerprintSet && !ExitFingerprintRegex.IsMatch(EntryNodeFingerprint))
         {
-            error = "Manual guard fingerprint must be exactly 40 hexadecimal characters.";
+            error = "Manual guard fingerprint must be exactly 40 hexadecimal characters. Correct or clear it under Settings, Advanced.";
             return false;
         }
 
-        if (!SmartConnectEnabled && IsManualMiddleNodeFingerprintSet && !ExitFingerprintRegex.IsMatch(MiddleNodeFingerprint))
+        if (IsManualMiddleNodeFingerprintSet && !ExitFingerprintRegex.IsMatch(MiddleNodeFingerprint))
         {
-            error = "Manual middle fingerprint must be exactly 40 hexadecimal characters.";
+            error = "Manual middle fingerprint must be exactly 40 hexadecimal characters. Correct or clear it under Settings, Advanced.";
             return false;
         }
 
@@ -2585,7 +2642,7 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
             CustomDohHost = CustomDohHost,
             CustomDohPath = CustomDohPath,
             ProxyScopeMode = ProxyScopeMode,
-            ApplySystemProxyOnConnect = SystemProxyEnabled,
+            ApplySystemProxyOnConnect = _systemProxyWish.Wanted,
             PreferredSocksPort = ParsePreferredProxyPort(PreferredSocksPort, OnionHopConnectOptions.DefaultSocksPort),
             PreferredHttpPort = ParsePreferredProxyPort(PreferredHttpPort, OnionHopConnectOptions.DefaultHttpPort),
             AllowLanProxyAccess = AllowLanProxyAccess,
@@ -2645,12 +2702,7 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         KillSwitchHolding = update.KillSwitchHolding;
         SocksProxyPort = update.SocksPort.ToString();
         HttpProxyPort = update.HttpPort.HasValue ? update.HttpPort.Value.ToString() : "--";
-        // While connected, mirror the live OS proxy state. While disconnected, keep the user's
-        // desired (persisted) value so the Home toggle shows what will happen on the next connect.
-        if (update.IsConnected)
-        {
-            SystemProxyEnabled = _client.IsSystemProxyEnabled;
-        }
+        SyncSystemProxySwitch();
         CanToggleSystemProxy = ComputeCanToggleSystemProxy();
         var latestBridgeDataUpdate = _client.GetLastBridgeDataUpdateUtc();
         if (latestBridgeDataUpdate != LastBridgeDataUpdateUtc)
@@ -2757,7 +2809,7 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
             AutoConnect = settings.AutoConnect;
             AutoStartMode = ResolveAutoStartMode(settings);
             MinimizeToTray = settings.MinimizeToTray;
-            AutoUpdate = settings.AutoUpdate;
+            AutoUpdate = ResolveUpdateCheck(settings.AutoUpdate, settings.UpdateCheckDefaultsVersion);
             KillSwitchEnabled = settings.KillSwitchEnabled;
             ThemeMode = string.IsNullOrWhiteSpace(settings.ThemeMode)
                 ? (settings.IsDarkMode ? ThemeModeDark : ThemeModeLight)
@@ -2797,6 +2849,10 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
             SelectedBridgeType = string.IsNullOrWhiteSpace(settings.SelectedBridgeType)
                 ? SelectedBridgeType
                 : settings.SelectedBridgeType!.Trim().ToLowerInvariant();
+            if (IsOldBridgeTypeDefault(settings.BridgeTypeDefaultsVersion, SmartConnectEnabled, SelectedBridgeType))
+            {
+                SelectedBridgeType = BridgeTypeAutomatic;
+            }
             BridgeSourceMode = NormalizeBridgeSourceMode(settings.BridgeSourceMode);
             CustomBridges = settings.CustomBridges ?? string.Empty;
 
@@ -2857,8 +2913,8 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
             CustomDohHost = settings.CustomDohHost ?? string.Empty;
             CustomDohPath = string.IsNullOrWhiteSpace(settings.CustomDohPath) ? "/dns-query" : settings.CustomDohPath;
             ProxyScopeMode = NormalizeProxyScopeMode(settings.ProxyScopeMode);
-            // Desired post-connect system-proxy state (defaults to enabled, matching prior behavior).
-            SystemProxyEnabled = settings.SystemProxyEnabledByDefault ?? true;
+            _systemProxyWish.Load(settings);
+            SyncSystemProxySwitch();
             PreferredSocksPort = (settings.PreferredSocksPort is >= 1 and <= 65535
                 ? settings.PreferredSocksPort.Value
                 : OnionHopConnectOptions.DefaultSocksPort).ToString();
@@ -2964,7 +3020,8 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         _ipRefreshTimer?.Stop();
         _ipRefreshTimer = new DispatcherTimer
         {
-            // "every few seconds" but without spamming the endpoint
+            // Connected, every tick refreshes the exit address. Not connected, a tick only compares
+            // the network adapters and asks for the address when that is needed.
             Interval = TimeSpan.FromSeconds(15)
         };
 
@@ -2987,7 +3044,8 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
 
             try
             {
-                await _client.RefreshIpAsync(updateStatusMessage: false, CancellationToken.None).ConfigureAwait(false);
+                // Off the UI thread as well: reading the network adapters can take a moment.
+                await Task.Run(() => _client.RefreshIpIfNeededAsync()).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -2996,6 +3054,30 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         };
 
         _ipRefreshTimer.Start();
+    }
+
+    /// <summary>
+    /// The main window came to the front. The provider can change the address without any sign on this
+    /// computer, so an old answer is asked for again before someone reads it.
+    /// </summary>
+    public void OnWindowActivated()
+    {
+        if (_disposed || IsConnected || IsBusy)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await _client.RefreshIpIfNeededAsync(windowOpened: true).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Dispatcher.UIThread.Post(() => AppendLog($"Auto IP refresh failed: {ex.Message}"));
+            }
+        });
     }
 
     private void SaveSettings(bool allowDuringDispose = false)
@@ -3034,6 +3116,7 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
             UseTorBridges = UseTorBridges,
             UseCensoredMode = UseCensoredMode,
             SelectedBridgeType = SelectedBridgeType,
+            BridgeTypeDefaultsVersion = UserSettings.CurrentBridgeTypeDefaultsVersion,
             BridgeSourceMode = BridgeSourceMode,
             CustomBridges = CustomBridges,
             CustomBridgeSourceMigrated = _customBridgeSourceMigrated,
@@ -3053,7 +3136,6 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
             UpstreamProxyPort = UpstreamProxyPort,
             UpstreamProxyUsername = UpstreamProxyUsername,
             UpstreamProxyPassword = UpstreamProxyPassword,
-            SystemProxyEnabledByDefault = SystemProxyEnabled,
             PreferredSocksPort = ParsePreferredProxyPort(PreferredSocksPort, OnionHopConnectOptions.DefaultSocksPort),
             PreferredHttpPort = ParsePreferredProxyPort(PreferredHttpPort, OnionHopConnectOptions.DefaultHttpPort),
             AllowLanProxyAccess = AllowLanProxyAccess,
@@ -3091,6 +3173,7 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
             LanguageCode = SelectedLanguage
         };
 
+        _systemProxyWish.Save(settings);
         SaveV3Settings(settings);
         _settingsService.Save(settings);
     }
@@ -3658,6 +3741,28 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         && (savedDefaultsVersion ?? 0) < CurrentTunStackDefaultsVersion
         && string.Equals(stackMode, TunStackMixed, StringComparison.Ordinal);
 
+    /// <summary>
+    /// The bridge type's default became "automatic" when Smart Connect began to try the picked type
+    /// first. Settings saved before that carry "obfs4" for everyone, chosen or not, and with Smart
+    /// Connect on it did nothing. Such an "obfs4" is switched once, so these connects stay as they were.
+    /// With Smart Connect off the type did count, so there it stays. After that the saved settings carry
+    /// the new defaults version, and a saved "obfs4" is the user's choice.
+    /// </summary>
+    internal static bool IsOldBridgeTypeDefault(int? savedDefaultsVersion, bool smartConnect, string bridgeType) =>
+        smartConnect
+        && (savedDefaultsVersion ?? 0) < UserSettings.CurrentBridgeTypeDefaultsVersion
+        && string.Equals(bridgeType, "obfs4", StringComparison.Ordinal);
+
+    private const int CurrentUpdateCheckDefaultsVersion = 1;
+
+    /// <summary>
+    /// The update check is on by default since 3.13. Before, it was off for everyone and showed nothing when it was
+    /// on, so an "off" from that time is switched on once. After that the saved settings carry the new defaults
+    /// version, and an "off" is the user's choice and stays.
+    /// </summary>
+    internal static bool ResolveUpdateCheck(bool saved, int? savedDefaultsVersion) =>
+        saved || (savedDefaultsVersion ?? 0) < CurrentUpdateCheckDefaultsVersion;
+
     /// <summary>The TUN stack setting's description: on Linux it is about firewalls (#97).</summary>
     public string TunStackHint => LocalizationService.Get(IsLinux ? "Settings.TunStackHintLinux" : "Settings.TunStackHint");
 
@@ -3728,62 +3833,29 @@ public sealed partial class AppStateViewModel : ViewModelBase, IDisposable
         return normalized[..180].TrimEnd() + "...";
     }
 
-    private static Version GetCurrentAppVersion()
-    {
-        var assembly = Assembly.GetEntryAssembly() ?? Assembly.GetExecutingAssembly();
-        var informationalVersion = assembly
+    /// <summary>The version without the "+commit" part, such as 3.13 or 4.0-beta.1; null if the build has none.</summary>
+    private static string? ReadSemanticVersion() =>
+        (Assembly.GetEntryAssembly() ?? Assembly.GetExecutingAssembly())
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
-            .InformationalVersion;
-        var semanticVersion = informationalVersion?
+            .InformationalVersion
             .Split('+', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .FirstOrDefault();
 
-        var parsedVersion = UpdateService.ParseVersionFromTag(semanticVersion);
+    private static Version GetCurrentAppVersion()
+    {
+        var parsedVersion = UpdateService.ParseVersionFromTag(ReadSemanticVersion());
         if (HasKnownVersion(parsedVersion))
         {
             return parsedVersion;
         }
 
-        var assemblyVersion = assembly.GetName().Version;
+        var assemblyVersion = (Assembly.GetEntryAssembly() ?? Assembly.GetExecutingAssembly()).GetName().Version;
         if (assemblyVersion != null && HasKnownVersion(assemblyVersion))
         {
             return assemblyVersion;
         }
 
         return new Version(0, 0, 0);
-    }
-
-    private static bool IsVersionNewer(Version latest, Version current)
-    {
-        var latestParts = new[]
-        {
-            GetVersionPart(latest.Major),
-            GetVersionPart(latest.Minor),
-            GetVersionPart(latest.Build),
-            GetVersionPart(latest.Revision)
-        };
-        var currentParts = new[]
-        {
-            GetVersionPart(current.Major),
-            GetVersionPart(current.Minor),
-            GetVersionPart(current.Build),
-            GetVersionPart(current.Revision)
-        };
-
-        for (var index = 0; index < latestParts.Length; index++)
-        {
-            if (latestParts[index] > currentParts[index])
-            {
-                return true;
-            }
-
-            if (latestParts[index] < currentParts[index])
-            {
-                return false;
-            }
-        }
-
-        return false;
     }
 
     private static bool HasKnownVersion(Version version)

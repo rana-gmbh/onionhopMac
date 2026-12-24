@@ -41,20 +41,23 @@ internal static class Program
             RequestStop("Ctrl+C");
         };
 
-        // systemd, Docker and `kill` stop the CLI with SIGTERM, and a dropped SSH session sends
-        // SIGHUP. The runtime's default for both ends the process on the spot without disconnecting,
-        // which left Tor running on its ports after a plain `kill`. Stop the same way as Ctrl+C.
-        void OnStopSignal(PosixSignalContext context)
+        void OnSignal(PosixSignalContext context)
         {
-            context.Cancel = true;
-            RequestStop(context.Signal.ToString());
+            OnStopSignal(context, host.RestoreSystemProxy, RequestStop);
+            if (OperatingSystem.IsWindows())
+            {
+                // Windows ends the process once this returns, and otherwise after a few seconds. Until then
+                // Main disconnects and ends it itself.
+                Thread.Sleep(Timeout.Infinite);
+            }
         }
 
-        using var sigterm = OperatingSystem.IsWindows() ? null : PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnStopSignal);
-        using var sighup = OperatingSystem.IsWindows() ? null : PosixSignalRegistration.Create(PosixSignal.SIGHUP, OnStopSignal);
+        var sigterm = PosixSignalRegistration.Create(PosixSignal.SIGTERM, OnSignal);
+        var sighup = PosixSignalRegistration.Create(PosixSignal.SIGHUP, OnSignal);
 
         try
         {
+            await host.RemoveLeftoversAsync();
             if (args.Length == 0)
             {
                 host.PrintBanner();
@@ -72,7 +75,26 @@ internal static class Program
         finally
         {
             await host.ShutdownAsync();
+            if (!OperatingSystem.IsWindows())
+            {
+                // On Windows this would wait for the handler above, which never returns.
+                sigterm.Dispose();
+                sighup.Dispose();
+            }
         }
+    }
+
+    /// <summary>
+    /// systemd, Docker and `kill` stop the CLI with SIGTERM, and a dropped SSH session sends SIGHUP. On
+    /// Windows these are a shutdown and the closed console window. The runtime's default ends the process on
+    /// the spot without disconnecting. Stop the same way as Ctrl+C, but restore the system proxy first, in
+    /// case the time does not last for more.
+    /// </summary>
+    internal static void OnStopSignal(PosixSignalContext context, Action restoreSystemProxy, Action<string> requestStop)
+    {
+        context.Cancel = true;
+        restoreSystemProxy();
+        requestStop(context.Signal.ToString());
     }
 }
 
@@ -82,6 +104,8 @@ internal sealed class CliHost : IAsyncDisposable
     private readonly SmartConnectAdvisor _advisor = new();
     private readonly SmartConnectSession _smartConnect;
     private readonly SettingsService _settingsService = new();
+    // Windows, another VPN or a second OnionHop can take the system proxy away while this one is connected.
+    private readonly Timer _proxyCheck;
     private readonly object _statusLock = new();
     private readonly object _consoleLock = new();
     private CancellationTokenSource? _connectCts;
@@ -114,6 +138,7 @@ internal sealed class CliHost : IAsyncDisposable
         _client.DependencyUpdated += (_, update) => OnDependencyUpdated(update);
         _client.StatusUpdated += (_, update) => OnStatusUpdated(update);
         _client.LoadCachedBridgeMetadata();
+        _proxyCheck = new Timer(_ => _client.VerifySystemProxyStillApplied(), null, TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(15));
     }
 
     // ----- Banner / help ----------------------------------------------------------------------
@@ -302,6 +327,7 @@ internal sealed class CliHost : IAsyncDisposable
         {
             CommandResult.Success => 0,
             CommandResult.Exit => 0,
+            CommandResult.WrongUsage => 2,
             _ => 1
         };
     }
@@ -323,7 +349,11 @@ internal sealed class CliHost : IAsyncDisposable
             case "connect":
             case "c":
             {
-                var request = ParseConnectRequest(rest, holdDefault: !isInteractive);
+                if (ParseConnectRequest(rest, holdDefault: !isInteractive) is not { } request)
+                {
+                    return CommandResult.WrongUsage;
+                }
+
                 var connected = await ConnectAsync(request, token);
                 if (!connected)
                 {
@@ -393,8 +423,8 @@ internal sealed class CliHost : IAsyncDisposable
 
             case "proxy":
             {
-                if (rest.Count == 0) { WriteWarning("Usage: proxy <on|off>"); return CommandResult.Failure; }
-                var enable = ParseBoolean(rest[0], false);
+                // "proxy onn" used to count as off.
+                if (rest.Count == 0 || ParseSwitch(rest[0]) is not { } enable) { WriteWarning("Usage: proxy <on|off>"); return CommandResult.WrongUsage; }
                 if (!_client.CanToggleSystemProxy)
                 {
                     WriteWarning("System proxy can only be toggled while connected in a system-scope proxy mode.");
@@ -437,7 +467,11 @@ internal sealed class CliHost : IAsyncDisposable
 
             case "plan":
             {
-                var request = ParseConnectRequest(rest, holdDefault: false);
+                if (ParseConnectRequest(rest, holdDefault: false) is not { } request)
+                {
+                    return CommandResult.WrongUsage;
+                }
+
                 await ShowPlanAsync(request, token);
                 return CommandResult.Success;
             }
@@ -539,12 +573,6 @@ internal sealed class CliHost : IAsyncDisposable
                         WriteInfo($"Network: {plan.CountryCode}  risk={plan.Risk}  (score {plan.RestrictionScore:0.00})");
                     }
                 });
-
-            // An explicit --bridge-type goes first; Smart Connect's plan follows as the fallback.
-            if (request.BridgeTypeProvided)
-            {
-                strategies = SmartConnectAdvisor.LeadWithChosenBridge(strategies, baseOptions);
-            }
         }
         else
         {
@@ -591,6 +619,12 @@ internal sealed class CliHost : IAsyncDisposable
 
             spinner.Stop();
             snapshot = GetStatusSnapshot();
+            if (_client.PinnedExitUnavailable)
+            {
+                WriteWarning(snapshot.StatusMessage);
+                WriteInfo("Connect without --exit-fingerprint, or pass another relay.");
+                return false;
+            }
 
             // Connected is not the same as usable: on a network that throttles Tor, Tor can finish
             // bootstrapping while almost nothing gets through (#98). Check before remembering this
@@ -643,6 +677,12 @@ internal sealed class CliHost : IAsyncDisposable
                 var ipKnown = IPAddress.TryParse(snapshot.CurrentIp, out _);
                 WriteSuccess($"Connected via {strategy.Name} after {FormatSeconds(connectClock.Elapsed)}.  " +
                              $"IP {(ipKnown ? snapshot.CurrentIp : "still being looked up")}   SOCKS 127.0.0.1:{snapshot.SocksPort}");
+                if (request.SmartConnect &&
+                    SmartConnectAdvisor.DescribeChosenBridgeFallback(baseOptions, strategy) is { } fallbackNote)
+                {
+                    WriteWarning(fallbackNote);
+                }
+
                 if (!ipKnown)
                 {
                     // Printed by OnStatusUpdated once a later lookup finds it.
@@ -840,12 +880,18 @@ internal sealed class CliHost : IAsyncDisposable
         }
 
         var s = _settingsService.Load() ?? new UserSettings();
-        s.CustomBridges = string.Join(Environment.NewLine, working);
+        var library = new SavedBridgeStore();
+        var notKept = library.KeepReplacedBridges(s.CustomBridges, working, out var kept);
+        s.CustomBridges = string.Join(Environment.NewLine, working.Concat(notKept));
         s.BridgeSourceMode = OnionHopConnectOptions.BridgeSourceCustom;
         s.UseTorBridges = true;
         s.CustomBridgeSourceMigrated = true;
         _settingsService.Save(s);
         WriteSuccess($"Applied {working.Count} reachable bridge(s) as your custom list. Run `connect` to use them.");
+        if (kept > 0)
+        {
+            WriteInfo($"The {kept} bridge(s) you had there before are kept in {library.StorePath}. The app shows them under Saved on the scanner page.");
+        }
     }
 
     private async Task ReachabilityAsync(CancellationToken token)
@@ -983,13 +1029,8 @@ internal sealed class CliHost : IAsyncDisposable
         var baseOptions = BuildBaseOptions(request);
 
         // The order connect would use: the plan after the reachability check and what this network's
-        // memory says, with an explicit --bridge-type first.
+        // memory says, with the bridge type that was asked for first.
         var strategies = await _smartConnect.BuildStrategiesAsync(baseOptions, _ => { }, notice, notice, token);
-        if (request.BridgeTypeProvided)
-        {
-            strategies = SmartConnectAdvisor.LeadWithChosenBridge(strategies, baseOptions);
-        }
-
         var plan = _smartConnect.Plan;
         var risk = plan?.Risk ?? SmartConnectAdvisor.RiskLevel.Unknown;
         var score = plan?.RestrictionScore ?? 0;
@@ -1061,6 +1102,7 @@ internal sealed class CliHost : IAsyncDisposable
             s.SelectedConnectionMode = opts.SelectedConnectionMode;
             s.UseTorBridges = opts.UseTorBridges;
             s.SelectedBridgeType = opts.SelectedBridgeType;
+            s.BridgeTypeDefaultsVersion = UserSettings.CurrentBridgeTypeDefaultsVersion;
             s.BridgeSourceMode = opts.BridgeSourceMode;
             s.SelectedLocation = opts.SelectedLocation;
             s.SelectedEntryLocation = opts.SelectedEntryLocation;
@@ -1394,9 +1436,16 @@ internal sealed class CliHost : IAsyncDisposable
 
     // ----- Parsing ----------------------------------------------------------------------------
 
-    private static ConnectRequest ParseConnectRequest(IReadOnlyList<string> args, bool holdDefault)
+    // Null after a mistake in the options, which has been reported then.
+    private ConnectRequest? ParseConnectRequest(IReadOnlyList<string> args, bool holdDefault)
     {
-        var o = ParseOptions(args);
+        var o = ConnectArguments.Parse(args, out var problem);
+        if (problem != null)
+        {
+            WriteWarning($"{problem} Nothing was connected.");
+            return null;
+        }
+
         return new ConnectRequest(
             Mode: GetOption(o, "mode", "proxy"),
             SmartConnect: GetBool(o, "smart", true),
@@ -1418,30 +1467,14 @@ internal sealed class CliHost : IAsyncDisposable
             StrictManualExitNodeFingerprint: GetBool(o, "strict-exit-fingerprint", true),
             Engine: GetOption(o, "engine", "auto"),
             BridgeSource: GetOption(o, "bridge-source", "auto"),
-            BridgeSourceProvided: o.ContainsKey("bridge-source"),
+            // Empty counts as not given: a script's "--bridge-source=$SOURCE" must not replace a saved own list.
+            BridgeSourceProvided: GetOption(o, "bridge-source", string.Empty).Length > 0,
             ShareWithLan: GetBool(o, "lan", false),
             LanInterface: NullIfBlank(GetOption(o, "lan-interface", string.Empty)),
             SniHosts: NullIfBlank(GetOption(o, "sni", string.Empty)));
     }
 
     private static string? NullIfBlank(string value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
-
-    private static Dictionary<string, string> ParseOptions(IReadOnlyList<string> args)
-    {
-        var options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        for (var i = 0; i < args.Count; i++)
-        {
-            var token = args[i];
-            if (!token.StartsWith("--", StringComparison.Ordinal)) continue;
-            var span = token.AsSpan(2);
-            var eq = span.IndexOf('=');
-            if (eq >= 0) { options[span[..eq].ToString()] = span[(eq + 1)..].ToString(); continue; }
-            var key = span.ToString();
-            if (i + 1 < args.Count && !args[i + 1].StartsWith("--", StringComparison.Ordinal)) { options[key] = args[++i]; }
-            else { options[key] = "true"; }
-        }
-        return options;
-    }
 
     private static List<string> Tokenize(string line)
     {
@@ -1494,11 +1527,13 @@ internal sealed class CliHost : IAsyncDisposable
     private static bool? GetNullableBool(IReadOnlyDictionary<string, string> o, string key)
         => o.TryGetValue(key, out var raw) && !string.IsNullOrWhiteSpace(raw) ? ParseBoolean(raw, false) : null;
 
-    private static bool ParseBoolean(string raw, bool fallback) => raw.Trim().ToLowerInvariant() switch
+    private static bool ParseBoolean(string raw, bool fallback) => ParseSwitch(raw) ?? fallback;
+
+    private static bool? ParseSwitch(string raw) => raw.Trim().ToLowerInvariant() switch
     {
         "1" or "true" or "on" or "yes" or "y" => true,
         "0" or "false" or "off" or "no" or "n" => false,
-        _ => fallback
+        _ => null
     };
 
     private static bool IsValidExitNodeFingerprint(string value)
@@ -1660,6 +1695,15 @@ internal sealed class CliHost : IAsyncDisposable
 
     // ----- Lifecycle --------------------------------------------------------------------------
 
+    /// <summary>What a session left behind that ended in a crash or a power cut, as the app does at its start.</summary>
+    public async Task RemoveLeftoversAsync()
+    {
+        _client.ClearLeftoverSystemProxy();
+        await _client.RemoveLeftoverDnsRuleAsync(mayAskForPermission: false);
+    }
+
+    public void RestoreSystemProxy() => _client.RestoreSystemProxy();
+
     public async Task ShutdownAsync()
     {
         try { _connectCts?.Cancel(); await _client.DisconnectAsync(); } catch { }
@@ -1668,6 +1712,7 @@ internal sealed class CliHost : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await ShutdownAsync();
+        await _proxyCheck.DisposeAsync();
         _connectCts?.Dispose();
         _client.Dispose();
     }
@@ -1723,7 +1768,7 @@ internal sealed class CliHost : IAsyncDisposable
         }
     }
 
-    private enum CommandResult { Success, Failure, Exit }
+    private enum CommandResult { Success, Failure, WrongUsage, Exit }
 
     private sealed record ConnectRequest(
         string Mode,

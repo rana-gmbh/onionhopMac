@@ -7,9 +7,10 @@ using System.Threading.Tasks;
 namespace OnionHopV3.Core.Services;
 
 /// <summary>
-/// What a Smart Connect connect does around the advisor's plan. It orders the attempts: in a censored
-/// network a quick check of which transports answer at all, then what failed on this network recently
-/// goes last and what worked here before goes first. And it remembers how each attempt went. The app
+/// What a Smart Connect connect does around the advisor's plan. It orders the attempts: the bridge type
+/// the user picked goes first; for the rest, in a censored network a quick check of which transports
+/// answer at all, then what failed on this network recently goes last and what worked here before goes
+/// first. And it remembers how each attempt went. The app
 /// and the CLI both connect through one of these; the CLI used to take the bare plan and remember
 /// nothing, so it retried the same failing transports on every connect (#89).
 /// </summary>
@@ -25,6 +26,10 @@ public sealed class SmartConnectSession
     // The network (country + address prefix) the current attempts run on, so a success is remembered
     // and stale memory forgotten against the right one. Null until a plan knows the network.
     private string? _networkKey;
+
+    // One of the current attempts failed over something on this computer, so "everything failed" says
+    // nothing about what is remembered for this network.
+    private bool _failedOutsideTor;
 
     public SmartConnectSession(OnionHopClient client, SmartConnectAdvisor advisor, SmartConnectMemory memory)
     {
@@ -58,16 +63,38 @@ public sealed class SmartConnectSession
         // Set again below once the plan knows the network; until then nothing may be remembered
         // against the previous connect's network.
         _networkKey = null;
+        _failedOutsideTor = false;
         Plan = null;
+
+        var chosenType = SmartConnectAdvisor.GetChosenBridgeType(baseOptions);
+        if (chosenType != null)
+        {
+            notice($"Smart Connect: starting with the bridge type you chose ({chosenType}).");
+        }
+        else if (baseOptions.UseTorBridges &&
+                 string.Equals(baseOptions.SelectedBridgeType?.Trim(), "custom", StringComparison.OrdinalIgnoreCase) &&
+                 !string.Equals(baseOptions.BridgeSourceMode, OnionHopConnectOptions.BridgeSourceCustom, StringComparison.Ordinal))
+        {
+            notice("Note: your own bridges are only used when Bridge source is set to \"Custom list\" in Settings.");
+        }
 
         try
         {
-            var plan = await _advisor.BuildPlanAsync(baseOptions, log, token).ConfigureAwait(false);
+            // Through the client, so the address found here also serves Home and the tunnel check.
+            var plan = await _advisor.BuildPlanAsync(
+                baseOptions,
+                log,
+                token,
+                lookupToken => _client.LookUpDirectIpAsync(
+                    message => log($"Smart Connect: {message}"),
+                    lookupToken)).ConfigureAwait(false);
             Plan = plan;
             planned?.Invoke(plan);
             if (plan.Strategies.Count > 0)
             {
-                var strategies = plan.Strategies;
+                // The bridge type the user picked goes first and is not up for ordering: only the
+                // rest, the fallback, is sorted by what is reachable and what this network remembers.
+                var (chosen, strategies) = SmartConnectAdvisor.TakeChosenBridge(plan.Strategies, baseOptions);
 
                 // Reachability racing: in restricted/severe networks, concurrently probe which bridge
                 // transports get through at all and try the dead ones last, instead of spending a whole
@@ -94,8 +121,9 @@ public sealed class SmartConnectSession
                     strategies = demoted;
                 }
 
-                // Success memory: what worked on this network before goes first; the rest of the ladder
-                // stays as the fallback. If everything fails, the memory is forgotten (RecordAllFailed).
+                // Success memory: what worked on this network before goes first (after the picked type);
+                // the rest of the ladder stays as the fallback. If everything fails, the memory is
+                // forgotten (RecordAllFailed).
                 var remembered = _memory.TryGet(_networkKey);
                 if (remembered != null)
                 {
@@ -103,13 +131,15 @@ public sealed class SmartConnectSession
                     if (promoted.Count > 0 &&
                         !string.Equals(promoted[0].Name, strategies[0].Name, StringComparison.OrdinalIgnoreCase))
                     {
-                        notice($"Smart Connect: trying '{remembered.Transport}' first (worked on this network before).");
+                        notice(chosen == null
+                            ? $"Smart Connect: trying '{remembered.Transport}' first (worked on this network before)."
+                            : $"Smart Connect: trying '{remembered.Transport}' after that (worked on this network before).");
                     }
 
-                    return promoted;
+                    strategies = promoted;
                 }
 
-                return strategies;
+                return chosen == null ? strategies : strategies.Prepend(chosen).ToList();
             }
 
             _networkKey = null;
@@ -126,7 +156,14 @@ public sealed class SmartConnectSession
             notice($"Smart Connect planner failed: {ex.Message}. Falling back to generic profile.");
         }
 
-        var genericFallback = SmartConnectAdvisor.BuildStrategiesForRisk(baseOptions, SmartConnectAdvisor.RiskLevel.Unknown);
+        var (chosenBridge, genericFallback) = SmartConnectAdvisor.TakeChosenBridge(
+            SmartConnectAdvisor.BuildStrategiesForRisk(baseOptions, SmartConnectAdvisor.RiskLevel.Unknown),
+            baseOptions);
+        if (chosenBridge != null)
+        {
+            return genericFallback.Prepend(chosenBridge).ToList();
+        }
+
         if (genericFallback.Count > 0)
         {
             return genericFallback;
@@ -153,6 +190,13 @@ public sealed class SmartConnectSession
             _memory.RecordSuccess(_networkKey, transport, strategy.Options.UseTorBridges);
             StartupLogger.Write($"Smart Connect: {strategy.Name} connected after {elapsed.TotalSeconds:0} s.");
             return true;
+        }
+
+        if (!status.IsConnected && _client.FailedOutsideTor)
+        {
+            _failedOutsideTor = true;
+            StartupLogger.Write($"Smart Connect: {strategy.Name} failed after {elapsed.TotalSeconds:0} s over something other than Tor, so it is not remembered: {status.StatusMessage}");
+            return false;
         }
 
         _memory.RecordFailure(_networkKey, transport);
@@ -202,9 +246,16 @@ public sealed class SmartConnectSession
 
     /// <summary>
     /// Every strategy failed: whatever was remembered for this network no longer works (censors move),
-    /// so forget it and work it out afresh next time.
+    /// so forget it and work it out afresh next time. Unless an attempt failed over something else than
+    /// Tor (<see cref="OnionHopClient.FailedOutsideTor"/>): what worked before then still may.
     /// </summary>
-    public void RecordAllFailed() => _memory.Invalidate(_networkKey);
+    public void RecordAllFailed()
+    {
+        if (!_failedOutsideTor)
+        {
+            _memory.Invalidate(_networkKey);
+        }
+    }
 
     /// <summary>
     /// Concurrently measure which bridge transports get through on this network, each with the options

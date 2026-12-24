@@ -24,6 +24,7 @@
   <x:String x:Key="Scanner.Stop">توقف</x:String>
   <x:String x:Key="Scanner.Export">صادر کردن موارد کارآمد</x:String>
   <x:String x:Key="Scanner.ApplyAsCustom">استفاده از موارد کارآمد به عنوان پل</x:String>
+  <x:String x:Key="Scanner.AppliedAndKept">پل‌های کارآمد اکنون فهرست سفارشی شما هستند. پل‌های قبلی شما در تب «ذخیره‌شده» هستند.</x:String>
   <x:String x:Key="Scanner.ColType">نوع پل</x:String>
   <x:String x:Key="Scanner.ColHost">میزبان</x:String>
   <x:String x:Key="Scanner.ColPort">پورت</x:String>
@@ -72,6 +73,7 @@
   <x:String x:Key="Saved.Title">پل‌ها و SNI ذخیره‌شده</x:String>
   <x:String x:Key="Saved.Subtitle">کتابخانه پل‌ها و میزبان‌های SNI ذخیره‌شده شما. برای استفاده اعمال کنید، یا برچسب‌گذاری و حذف کنید.</x:String>
   <x:String x:Key="Saved.Clear">پاک‌کردن همه</x:String>
+  <x:String x:Key="Saved.ClearQuestion">همه موارد ذخیره‌شده در اینجا حذف شوند؟ این کار برگشت‌پذیر نیست.</x:String>
   <x:String x:Key="Saved.ColType">نوع</x:String>
   <x:String x:Key="Saved.ColLine">پل / SNI</x:String>
   <x:String x:Key="Saved.ColLabel">برچسب</x:String>
@@ -104,7 +106,7 @@
   <x:String x:Key="Home.BridgeDataLastUpdateUnknown">آخرین بروزرسانی داده‌های پل: هنوز بروزرسانی نشده.</x:String>
   <x:String x:Key="Home.BridgeDataLastUpdateValue">آخرین بروزرسانی داده‌های پل: {0}</x:String>
   <x:String x:Key="Home.SmartConnect">اتصال هوشمند (توصیه‌شده)</x:String>
-  <x:String x:Key="Home.SmartConnectHint">به‌طور خودکار بهترین استراتژی اتصال Tor را برای شبکه و پروفایل کشور شما انتخاب می‌کند. وقتی فعال است، تنظیمات پل/سانسور ممکن است نادیده گرفته شوند.</x:String>
+  <x:String x:Key="Home.SmartConnectHint">راهی برای اتصال به Tor پیدا می‌کند که در شبکه شما کار کند. اگر پل‌ها روشن باشند، اول نوعی که انتخاب کرده‌اید امتحان می‌شود و اگر کار نکند، انواع دیگر. خروجی انتخابی شما حفظ می‌شود.</x:String>
   <x:String x:Key="Home.Mode">حالت</x:String>
   <x:String x:Key="Home.ModeProxy">حالت Proxy</x:String>
   <x:String x:Key="Home.ModeTun">حالت TUN/VPN</x:String>
@@ -341,6 +343,9 @@
   <x:String x:Key="Status.CancelingConnect">در حال لغو تلاش اتصال...</x:String>
   <x:String x:Key="Status.DefaultsRestored">تنظیمات پیش‌فرض بازگردانده شد.</x:String>
   <x:String x:Key="Status.CheckingComponents">در حال بررسی اجزا...</x:String>
+  <x:String x:Key="Status.DnsRuleLeft">یک قانون DNS که از جلسه قبلی باقی مانده نمی‌گذارد برنامه‌ها سایت‌ها را پیدا کنند. روی «اتصال» بزنید و درخواست مجوز Windows را بپذیرید تا OnionHop آن را حذف کند.</x:String>
+  <x:String x:Key="Status.DnsRuleRemoved">قانون DNS باقی‌مانده از جلسه قبلی حذف شد. جستجوی نام‌ها دوباره کار می‌کند.</x:String>
+  <x:String x:Key="Status.TunnelLeft">کمکی مدیر متوقف شده، اما تونل آن شاید هنوز فعال باشد. اگر هیچ سایتی باز نمی‌شود، روی «اتصال» بزنید و درخواست مجوز Windows را بپذیرید تا OnionHop آن را ببندد.</x:String>
 
   <!-- Tray -->
   <x:String x:Key="Tray.Tooltip">OnionHop V3</x:String>
@@ -389,6 +394,10 @@
   <x:String x:Key="Home.DetailKillSwitch">اتصال به‌طور غیرمنتظره قطع شد، پس همهٔ ترافیک اینترنت مسدود شده تا بدون Tor خارج نشود. برای استفاده از اتصال عادی خود اینترنت را بازگردانید، یا دوباره وصل شوید.</x:String>
   <x:String x:Key="Home.RestoreInternet">بازگرداندن اینترنت</x:String>
   <x:String x:Key="Home.LatestActivity">آخرین</x:String>
+  <x:String x:Key="Home.NewVersionTitle">OnionHop {0} منتشر شد</x:String>
+  <x:String x:Key="Home.NewVersionBody">نسخه شما {0} است. صفحه دانلود در مرورگر شما باز می‌شود.</x:String>
+  <x:String x:Key="Home.NewVersionOpen">باز کردن صفحه دانلود</x:String>
+  <x:String x:Key="Home.NewVersionHide">پنهان کردن این نسخه</x:String>
   <x:String x:Key="Home.ViewLogs">مشاهده گزارش‌ها</x:String>
   <x:String x:Key="Home.ConnectionSection">اتصال</x:String>
   <x:String x:Key="Home.MoreSettings">تنظیمات بیشتر</x:String>
@@ -415,7 +424,7 @@
   <x:String x:Key="Settings.AutoConnectHint">برنامه را آماده اتصال بدون کلیک اضافی راه‌اندازی می‌کند.</x:String>
   <x:String x:Key="Settings.AutoStartHint">کنترل می‌کند که آیا OnionHop همراه با جلسه دسکتاپ شما راه‌اندازی شود.</x:String>
   <x:String x:Key="Settings.MinimizeToTrayHint">بستن پنجره OnionHop را در سینی/نوار منو زنده نگه می‌دارد.</x:String>
-  <x:String x:Key="Settings.AutoUpdateHint">ابرداده‌های انتشار GitHub را بررسی می‌کند و ساخت‌های جدیدتر را نشان می‌دهد.</x:String>
+  <x:String x:Key="Settings.AutoUpdateHint">تا وقتی متصل هستید، OnionHop روزی یک بار از طریق Tor از GitHub می‌پرسد و اگر نسخه جدیدی باشد در صفحه «خانه» به شما می‌گوید. خودش چیزی نصب نمی‌کند. اگر نمی‌توانید متصل شوید، صفحه «درباره» هم نسخه‌های جدید را نشان می‌دهد، ولی در این حالت مستقیم از GitHub می‌پرسد.</x:String>
   <x:String x:Key="Settings.DiscordStatusHint">حضور غنی اختیاری. هیچ ترافیک یا محتوای مرور اشتراک‌گذاری نمی‌شود.</x:String>
   <x:String x:Key="Settings.AppearanceModeHint">از تنظیم سیستم پیروی کن، یا همیشه روشن یا تیره باشد.</x:String>
   <x:String x:Key="Settings.AccentColor">رنگ تاکیدی</x:String>
@@ -432,7 +441,7 @@
   <x:String x:Key="Settings.BlockLanAccess">مسدود کردن دسترسی LAN</x:String>
   <x:String x:Key="Settings.BlockLanAccessHint">به‌طور پیش‌فرض شنودگرهای proxy محلی را از LAN شما دور نگه می‌دارد.</x:String>
   <x:String x:Key="Settings.DnsLeakProtection">حفاظت از نشت DNS</x:String>
-  <x:String x:Key="Settings.DnsLeakProtectionHint">تمام DNS را از طریق Tor هدایت می‌کند تا جستجوهای معمولی نتوانند به ISP شما نشت کنند. در حالت Proxy این به مدیر نیاز دارد (Windows)؛ حالت TUN/VPN همیشه DNS را از طریق Tor هدایت می‌کند. توجه: نشت IP از WebRTC/UDP را متوقف نمی‌کند — برای آن از حالت TUN/VPN استفاده کنید.</x:String>
+  <x:String x:Key="Settings.DnsLeakProtectionHint">تمام DNS را از طریق Tor هدایت می‌کند تا جستجوهای معمولی نتوانند به ISP شما نشت کنند. در حالت Proxy این به مدیر نیاز دارد (Windows)؛ حالت TUN/VPN همیشه DNS را از طریق Tor هدایت می‌کند. در حالت Proxy با Arti، ArtiHop یا پل‌های webtunnel، Snowflake، meek، conjure و dnstt اثری ندارد. توجه: نشت IP از WebRTC/UDP را متوقف نمی‌کند؛ برای آن از حالت TUN/VPN استفاده کنید.</x:String>
   <x:String x:Key="Settings.TorOnlyMode">حالت فقط Tor</x:String>
   <x:String x:Key="Settings.TorOnlyModeHint">هر اتصالی را که از Tor نمی‌گذرد مسدود می‌کند، حتی وقتی OnionHop قطع یا بسته است و پس از راه‌اندازی دوباره، تا وقتی که آن را اینجا خاموش کنید. فقط Tor و خود OnionHop به اینترنت می‌رسند، دستگاه‌های شبکهٔ محلی شما در دسترس می‌مانند و تونل‌زنی تقسیمی و مسیرهایی که Tor را دور می‌زنند به کار نمی‌روند. از فایروال ویندوز استفاده می‌کند، تا وقتی روشن است استثناهای خروجی برنامه‌های دیگر را خاموش می‌کند و به دسترسی مدیر نیاز دارد.</x:String>
   <x:String x:Key="Settings.TorOnlyModeOnStatus">روشن: فقط Tor به اینترنت می‌رسد، چه متصل باشید چه نه.</x:String>
@@ -442,7 +451,7 @@
   <x:String x:Key="Settings.ClipboardProtectionHint">مقادیر کپی‌شده توسط OnionHop را پس از تأخیر کوتاهی در صورتی که کلیپ‌بورد تغییر نکرده باشد پاک می‌کند.</x:String>
   <x:String x:Key="Settings.PersistentHelper">نگه داشتن کمکی مدیر در حال اجرا</x:String>
   <x:String x:Key="Settings.PersistentHelperHint">یک کمکی پس‌زمینه نصب می‌کند که هنگام ورود شروع می‌شود تا حالت TUN/VPN هر بار که متصل می‌شوید مجوز مدیر نخواهد. به‌طور پیش‌فرض خاموش است؛ وقتی خاموش است، OnionHop هیچ وظیفه راه‌اندازی اضافه نمی‌کند.</x:String>
-  <x:String x:Key="Settings.ResetDescription">بازگردانی پیش‌فرض تنظیمات و پاک کردن شمارنده‌های جلسه فعلی.</x:String>
+  <x:String x:Key="Settings.ResetDescription">بازگردانی پیش‌فرض تنظیمات و پاک کردن شمارنده‌های جلسه فعلی. پل‌های خودتان در اسکنر در تب «ذخیره‌شده» باقی می‌مانند.</x:String>
   <x:String x:Key="Settings.TorEngineSection">موتور Tor</x:String>
   <x:String x:Key="Settings.TorEngine">ترجیح محیط اجرا</x:String>
   <x:String x:Key="Settings.TorEngineAutomatic">خودکار (توصیه‌شده)</x:String>
@@ -560,11 +569,6 @@
   <x:String x:Key="Status.ProtectionOffDetail">ترافیک در حال حاضر از مسیر شبکه معمولی شما استفاده می‌کند.</x:String>
   <x:String x:Key="Status.EngineClassicDetail">محیط اجرای کلاسیک امروز فعال است.</x:String>
   <x:String x:Key="Status.EngineAutomaticDetail">حالت خودکار در حال حاضر به محیط اجرای کلاسیک تبدیل می‌شود.</x:String>
-  <x:String x:Key="Status.UpdateChecksOff">بررسی بروزرسانی غیرفعال است</x:String>
-  <x:String x:Key="Status.UpdateChecking">در حال بررسی بروزرسانی‌ها</x:String>
-  <x:String x:Key="Status.UpdateUnknown">وضعیت بروزرسانی در دسترس نیست</x:String>
-  <x:String x:Key="Status.UpdateAvailable">بروزرسانی در دسترس است: {0}</x:String>
-  <x:String x:Key="Status.UpdateCurrent">به‌روز است</x:String>
   <!-- Routing rules and other strings that were English-only in every translation -->
   <x:String x:Key="Home.IpGeoCaveat">کشور نمایش داده شده از روی این IP تخمین زده می‌شود و ممکن است با خروجی انتخابی شما فرق کند. Tor همچنان از کشور خروجی‌ای که انتخاب کرده‌اید عبور می‌کند.</x:String>
   <x:String x:Key="Logs.TabBridges">پل فعلی</x:String>

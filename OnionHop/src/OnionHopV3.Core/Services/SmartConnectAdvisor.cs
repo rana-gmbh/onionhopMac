@@ -95,20 +95,32 @@ public sealed class SmartConnectAdvisor
         int UniqueAsnCount,
         DateTimeOffset? LastMeasurementUtc);
 
-    public async Task<Plan> BuildPlanAsync(OnionHopConnectOptions baseOptions, Action<string>? log, CancellationToken token)
+    public async Task<Plan> BuildPlanAsync(
+        OnionHopConnectOptions baseOptions,
+        Action<string>? log,
+        CancellationToken token,
+        Func<CancellationToken, Task<string?>>? directIpLookup = null)
     {
         // The user explicitly chose the Custom bridge source: honor it instead of racing our own
         // transports (issue #70). Smart Connect's per-transport strategies reset the source to Auto
         // and drop CustomBridges, so without this a pasted obfs4 bridge was ignored and the connect
         // ended up on a raced webtunnel/snowflake bridge the user never added.
-        if (string.Equals(baseOptions.BridgeSourceMode, OnionHopConnectOptions.BridgeSourceCustom, StringComparison.Ordinal)
-            && !string.IsNullOrWhiteSpace(baseOptions.CustomBridges))
+        if (UsesOwnBridgeList(baseOptions))
         {
             log?.Invoke("Smart Connect: using your custom bridge list (Custom source selected); skipping transport racing.");
             var customStrategy = new Strategy(
                 Name: "custom",
                 Reason: "Custom bridge list from your settings.",
-                Options: baseOptions with { UseTorBridges = true, UseCensoredMode = true });
+                Options: baseOptions with
+                {
+                    UseTorBridges = true,
+                    UseCensoredMode = true,
+                    // Their own lines say which transport they need. "Automatic" would only start the same
+                    // list up to three times.
+                    SelectedBridgeType = OnionHopClient.IsAutomaticBridgeType(baseOptions.SelectedBridgeType)
+                        ? "obfs4"
+                        : baseOptions.SelectedBridgeType
+                });
             return new Plan(
                 PublicIp: null,
                 CountryCode: null,
@@ -127,9 +139,11 @@ public sealed class SmartConnectAdvisor
         // the first attempt. Side by side under one short budget, a dead lookup costs seconds.
         using var lookupBudget = CancellationTokenSource.CreateLinkedTokenSource(token);
         lookupBudget.CancelAfter(LookupBudget);
-        var ipLookup = IpLookupService.TryFetchDirectIpAsync(
-            message => log?.Invoke($"Smart Connect: {message}"),
-            lookupBudget.Token);
+        var ipLookup = directIpLookup != null
+            ? directIpLookup(lookupBudget.Token)
+            : IpLookupService.TryFetchDirectIpAsync(
+                message => log?.Invoke($"Smart Connect: {message}"),
+                lookupBudget.Token);
         var countryLookup = ResolveCountryCodeAsync(log, lookupBudget.Token);
         var publicIp = await WithinBudgetAsync(ipLookup, token, null).ConfigureAwait(false);
         var countryCode = await WithinBudgetAsync(countryLookup, token, null).ConfigureAwait(false);
@@ -564,7 +578,6 @@ public sealed class SmartConnectAdvisor
                 SelectedBridgeType = AutomaticBridgeType,
                 BridgeSourceMode = OnionHopConnectOptions.BridgeSourceAuto,
                 CustomBridges = null,
-                ExitNodeFingerprint = null,
                 SmartConnectAttemptTimeoutSeconds = timeoutSeconds
             }));
     }
@@ -591,7 +604,6 @@ public sealed class SmartConnectAdvisor
                 CustomSniHosts = null,
                 CountryBridgeLines = countryBridgeLines is { Count: > 0 } ? string.Join("\n", countryBridgeLines) : null,
                 SelectedEntryLocation = OnionHopConnectOptions.AutomaticLocationLabel,
-                ExitNodeFingerprint = null,
                 SmartConnectAttemptTimeoutSeconds = BridgeAttemptTimeoutSeconds
             }));
     }
@@ -642,39 +654,101 @@ public sealed class SmartConnectAdvisor
         return reordered;
     }
 
+    // Their own list is the plan then (see BuildPlanAsync); a bridge type picked next to it adds nothing.
+    private static bool UsesOwnBridgeList(OnionHopConnectOptions options) =>
+        string.Equals(options.BridgeSourceMode, OnionHopConnectOptions.BridgeSourceCustom, StringComparison.Ordinal) &&
+        !string.IsNullOrWhiteSpace(options.CustomBridges);
+
     /// <summary>
-    /// Puts a bridge type the user picked explicitly (the CLI's <c>--bridge-type</c>) first. It runs
-    /// with their own options (bridge source, custom lines, SNI hosts) and Smart Connect's per-attempt
-    /// budget, and the plan's own attempt at that transport is dropped so it is not tried twice. The
-    /// rest of the plan stays as the fallback. Automatic bridges leave the plan as it is.
+    /// The bridge type the user picked, or null when Smart Connect is free to choose: bridges are off,
+    /// the type is automatic, or the bridges come from their own list. A type saved while the bridges
+    /// switch is off was not picked: "obfs4" used to be the default and was saved for everyone.
     /// </summary>
-    public static IReadOnlyList<Strategy> LeadWithChosenBridge(
-        IReadOnlyList<Strategy> strategies,
-        OnionHopConnectOptions chosen)
+    public static string? GetChosenBridgeType(OnionHopConnectOptions options)
     {
-        var bridgeType = chosen.SelectedBridgeType?.Trim().ToLowerInvariant();
-        if (string.IsNullOrEmpty(bridgeType) || OnionHopClient.IsAutomaticBridgeType(bridgeType))
+        var bridgeType = options.SelectedBridgeType?.Trim().ToLowerInvariant();
+        return !options.UseTorBridges ||
+               string.IsNullOrEmpty(bridgeType) ||
+               OnionHopClient.IsAutomaticBridgeType(bridgeType) ||
+               bridgeType == "custom" ||
+               UsesOwnBridgeList(options)
+            ? null
+            : bridgeType;
+    }
+
+    /// <summary>
+    /// Splits off the attempt with the bridge type the user picked, which goes first whatever the plan
+    /// says. It runs with their own options (bridge source, SNI hosts, AMP) and Smart Connect's
+    /// per-attempt budget, and takes over Tor's bridge lines for the country from the plan's own attempt
+    /// at that transport, unless the user set something they would override. The plan's own attempt is
+    /// dropped when it would only repeat the first one; with other bridges or fronts it stays, because
+    /// it can work where theirs do not. The rest is the fallback. Nothing picked: the plan as it is.
+    /// </summary>
+    public static (Strategy? Chosen, IReadOnlyList<Strategy> Fallback) TakeChosenBridge(
+        IReadOnlyList<Strategy> plan,
+        OnionHopConnectOptions options)
+    {
+        var bridgeType = GetChosenBridgeType(options);
+        if (bridgeType == null)
         {
-            return strategies;
+            return (null, plan);
         }
 
-        var lead = new Strategy(
+        if (string.Equals(options.BridgeSourceMode, OnionHopConnectOptions.BridgeSourceCustom, StringComparison.Ordinal))
+        {
+            // Their list is empty here (see GetChosenBridgeType). With it as the source this attempt would have no
+            // bridge at all, and the next one is often direct Tor.
+            options = options with { BridgeSourceMode = OnionHopConnectOptions.BridgeSourceAuto };
+        }
+
+        var canonical = CanonicalTransport(bridgeType);
+        bool IsChosen(Strategy strategy) => string.Equals(
+            CanonicalTransport(GetStrategyTransport(strategy)), canonical, StringComparison.OrdinalIgnoreCase);
+
+        var usesCountryLines =
+            string.Equals(options.BridgeSourceMode, OnionHopConnectOptions.BridgeSourceAuto, StringComparison.Ordinal) &&
+            string.IsNullOrWhiteSpace(options.CustomSniHosts) &&
+            !(options.UseSnowflakeAmp && canonical == "snowflake");
+
+        var chosen = new Strategy(
             Name: $"bridge:{bridgeType}",
             Reason: "The bridge type you chose.",
-            Options: chosen with
+            Options: options with
             {
-                UseTorBridges = true,
                 UseCensoredMode = true,
+                CountryBridgeLines = usesCountryLines ? plan.FirstOrDefault(IsChosen)?.Options.CountryBridgeLines : null,
+                CensorshipCountryCode = plan.Select(strategy => strategy.Options.CensorshipCountryCode)
+                    .FirstOrDefault(code => code != null) ?? options.CensorshipCountryCode,
                 SmartConnectAttemptTimeoutSeconds = BridgeAttemptTimeoutSeconds
             });
 
-        var canonical = CanonicalTransport(bridgeType);
-        return
-        [
-            lead,
-            .. strategies.Where(strategy => !string.Equals(
-                CanonicalTransport(GetStrategyTransport(strategy)), canonical, StringComparison.OrdinalIgnoreCase))
-        ];
+        // SNI hosts only change the transports that go through a front, such as snowflake.
+        var sameBridges = usesCountryLines ||
+            (string.Equals(options.BridgeSourceMode, OnionHopConnectOptions.BridgeSourceAuto, StringComparison.Ordinal) &&
+             plan.FirstOrDefault(IsChosen)?.Options.CountryBridgeLines == null &&
+             (string.IsNullOrWhiteSpace(options.CustomSniHosts) || OnionHopClient.BridgeTypeHasProbeableEndpoint(bridgeType)));
+
+        return (chosen, sameBridges ? plan.Where(strategy => !IsChosen(strategy)).ToList() : plan);
+    }
+
+    /// <summary>
+    /// What to say when Smart Connect connected, but not with the bridge type the user picked. Null when
+    /// it did, or when they picked none. Short enough for the Latest activity line on Home (140
+    /// characters), and "Note:" gives it the warning dot there.
+    /// </summary>
+    public static string? DescribeChosenBridgeFallback(OnionHopConnectOptions options, Strategy connected)
+    {
+        var chosen = GetChosenBridgeType(options);
+        var used = GetStrategyTransport(connected);
+        if (chosen == null || string.Equals(chosen, used, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var instead = string.Equals(used, "direct", StringComparison.OrdinalIgnoreCase)
+            ? "connected without a bridge"
+            : $"used {used} bridges";
+        return $"Note: {chosen} bridges did not get through on this network, so Smart Connect {instead}.";
     }
 
     // Tor's map and the plan call meek "meek"; the CLI and settings say "meek-azure".

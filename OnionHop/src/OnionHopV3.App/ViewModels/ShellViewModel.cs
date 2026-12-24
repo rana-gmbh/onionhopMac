@@ -15,6 +15,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Material.Icons;
 using OnionHopV3.App.Services;
+using OnionHopV3.Core.Services;
 
 namespace OnionHopV3.App.ViewModels;
 
@@ -233,8 +234,11 @@ public sealed class AboutPageViewModel : PageViewModelBase
         try
         {
             var releases = await FetchAllReleasesAsync();
-            var ordered = releases
+            State.NoteReleases(releases
                 .Where(static release => !release.Draft)
+                .Select(static release => (release.TagName, release.Prerelease)));
+            var ordered = releases
+                .Where(static release => !release.Draft && UpdateService.IsDesktopRelease(release.TagName))
                 .OrderBy(static release => release.PublishedAt ?? release.CreatedAt ?? DateTimeOffset.MinValue)
                 .ToList();
 

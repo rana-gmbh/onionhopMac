@@ -24,6 +24,7 @@
   <x:String x:Key="Scanner.Stop">Stopp</x:String>
   <x:String x:Key="Scanner.Export">Funktionierende exportieren</x:String>
   <x:String x:Key="Scanner.ApplyAsCustom">Als Bridges &#252;bernehmen</x:String>
+  <x:String x:Key="Scanner.AppliedAndKept">Die funktionierenden Bridges sind jetzt deine eigene Liste. Deine bisherigen findest du im Tab „Gespeichert“.</x:String>
   <x:String x:Key="Scanner.ColType">Bridge-Typ</x:String>
   <x:String x:Key="Scanner.ColHost">Host</x:String>
   <x:String x:Key="Scanner.ColPort">Port</x:String>
@@ -72,6 +73,7 @@
   <x:String x:Key="Saved.Title">Gespeicherte Bridges &amp; SNI</x:String>
   <x:String x:Key="Saved.Subtitle">Deine Bibliothek gespeicherter Bridges und SNI-Hosts. Anwenden zum Verwenden, oder umbenennen und entfernen.</x:String>
   <x:String x:Key="Saved.Clear">Alle löschen</x:String>
+  <x:String x:Key="Saved.ClearQuestion">Alles löschen, was hier gespeichert ist? Das lässt sich nicht rückgängig machen.</x:String>
   <x:String x:Key="Saved.ColType">Typ</x:String>
   <x:String x:Key="Saved.ColLine">Bridge / SNI</x:String>
   <x:String x:Key="Saved.ColLabel">Bezeichnung</x:String>
@@ -104,7 +106,7 @@
   <x:String x:Key="Home.BridgeDataLastUpdateUnknown">Bridge-Daten zuletzt aktualisiert: noch nicht aktualisiert.</x:String>
   <x:String x:Key="Home.BridgeDataLastUpdateValue">Bridge-Daten zuletzt aktualisiert: {0}</x:String>
   <x:String x:Key="Home.SmartConnect">Smart Connect (empfohlen)</x:String>
-  <x:String x:Key="Home.SmartConnectHint">W&#228;hlt automatisch die beste Tor-Verbindungsstrategie f&#252;r dein Netzwerk und L&#228;nderprofil. Wenn aktiviert, k&#246;nnen Bridge-/Zensur-Einstellungen &#252;berschrieben werden.</x:String>
+  <x:String x:Key="Home.SmartConnectHint">Findet einen Weg zu Tor, der in deinem Netzwerk funktioniert. Sind Bridges an, wird der gewählte Typ zuerst versucht, danach andere, falls er nicht funktioniert. Der gewählte Exit bleibt erhalten.</x:String>
   <x:String x:Key="Home.Mode">Modus</x:String>
   <x:String x:Key="Home.ModeProxy">Proxy-Modus</x:String>
   <x:String x:Key="Home.ModeTun">TUN/VPN-Modus</x:String>
@@ -341,6 +343,9 @@
   <x:String x:Key="Status.CancelingConnect">Verbindungsaufbau wird abgebrochen...</x:String>
   <x:String x:Key="Status.DefaultsRestored">Standardeinstellungen wiederhergestellt.</x:String>
   <x:String x:Key="Status.CheckingComponents">Komponenten werden gepr&#252;ft...</x:String>
+  <x:String x:Key="Status.DnsRuleLeft">Eine DNS-Regel aus einer früheren Sitzung hindert Programme daran, Websites zu finden. Klicke auf Verbinden und erlaube die Windows-Abfrage, dann entfernt OnionHop sie.</x:String>
+  <x:String x:Key="Status.DnsRuleRemoved">Eine DNS-Regel aus einer früheren Sitzung wurde entfernt. Die Namensauflösung funktioniert wieder.</x:String>
+  <x:String x:Key="Status.TunnelLeft">Der Administrator-Helfer hat sich beendet, und sein Tunnel läuft vielleicht noch. Wenn sich keine Website öffnet, klicke auf Verbinden und erlaube die Windows-Abfrage, dann beendet OnionHop ihn.</x:String>
 
   <!-- Tray -->
   <x:String x:Key="Tray.Tooltip">OnionHop V3</x:String>
@@ -389,6 +394,10 @@
   <x:String x:Key="Home.DetailKillSwitch">Die Verbindung ist unerwartet abgebrochen. Damit nichts ohne Tor rausgeht, ist der gesamte Internetverkehr blockiert. Gib das Internet frei, um deine normale Verbindung zu nutzen, oder verbinde dich neu.</x:String>
   <x:String x:Key="Home.RestoreInternet">Internet freigeben</x:String>
   <x:String x:Key="Home.LatestActivity">Zuletzt</x:String>
+  <x:String x:Key="Home.NewVersionTitle">OnionHop {0} ist da</x:String>
+  <x:String x:Key="Home.NewVersionBody">Du hast Version {0}. Die Download-Seite öffnet sich in deinem Browser.</x:String>
+  <x:String x:Key="Home.NewVersionOpen">Download-Seite öffnen</x:String>
+  <x:String x:Key="Home.NewVersionHide">Diese Version ausblenden</x:String>
   <x:String x:Key="Home.ViewLogs">Protokolle anzeigen</x:String>
   <x:String x:Key="Home.ConnectionSection">Verbindung</x:String>
   <x:String x:Key="Home.MoreSettings">Weitere Einstellungen</x:String>
@@ -415,7 +424,7 @@
   <x:String x:Key="Settings.AutoConnectHint">Startet die App bereits bereit zum Verbinden.</x:String>
   <x:String x:Key="Settings.AutoStartHint">Steuert, ob OnionHop mit der Desktop-Sitzung startet.</x:String>
   <x:String x:Key="Settings.MinimizeToTrayHint">Beim Schließen bleibt OnionHop im Tray bzw. in der Menüleiste aktiv.</x:String>
-  <x:String x:Key="Settings.AutoUpdateHint">Prüft GitHub-Release-Metadaten und zeigt neuere Builds an.</x:String>
+  <x:String x:Key="Settings.AutoUpdateHint">Solange du verbunden bist, fragt OnionHop einmal am Tag über Tor bei GitHub nach und zeigt dir auf der Startseite, wenn es eine neue Version gibt. Es installiert nichts von selbst. Wenn du dich nicht verbinden kannst, zeigt auch die Seite „Über“ neue Versionen, fragt GitHub dann aber direkt.</x:String>
   <x:String x:Key="Settings.DiscordStatusHint">Optionale Rich Presence. Es werden keine Verkehrs- oder Inhaltsdaten geteilt.</x:String>
   <x:String x:Key="Settings.AppearanceModeHint">Der Systemeinstellung folgen oder immer hell bzw. dunkel verwenden.</x:String>
   <x:String x:Key="Settings.AccentColor">Akzentfarbe</x:String>
@@ -432,7 +441,7 @@
   <x:String x:Key="Settings.BlockLanAccess">LAN-Zugriff blockieren</x:String>
   <x:String x:Key="Settings.BlockLanAccessHint">Hält lokale Proxy-Listener standardmäßig vom LAN fern.</x:String>
   <x:String x:Key="Settings.DnsLeakProtection">DNS-Leckschutz</x:String>
-  <x:String x:Key="Settings.DnsLeakProtectionHint">Leitet das gesamte DNS über Tor, damit normale Abfragen nicht an deinen Provider lecken. Im Proxy-Modus sind dafür Admin-Rechte nötig (Windows); der TUN/VPN-Modus leitet DNS immer über Tor. Hinweis: verhindert keine WebRTC-/UDP-IP-Lecks – dafür den TUN/VPN-Modus nutzen.</x:String>
+  <x:String x:Key="Settings.DnsLeakProtectionHint">Leitet das gesamte DNS über Tor, damit normale Abfragen nicht an deinen Provider lecken. Im Proxy-Modus sind dafür Admin-Rechte nötig (Windows); der TUN/VPN-Modus leitet DNS immer über Tor. Im Proxy-Modus wirkt er nicht mit Arti, ArtiHop oder den Bridges webtunnel, Snowflake, meek, conjure und dnstt. Hinweis: verhindert keine WebRTC-/UDP-IP-Lecks, dafür den TUN/VPN-Modus nutzen.</x:String>
   <x:String x:Key="Settings.TorOnlyMode">Nur-Tor-Modus</x:String>
   <x:String x:Key="Settings.TorOnlyModeHint">Blockiert jede Verbindung, die nicht über Tor läuft, auch wenn OnionHop getrennt oder geschlossen ist und nach einem Neustart, bis du ihn hier ausschaltest. Nur Tor und OnionHop selbst erreichen das Internet, Geräte in deinem lokalen Netzwerk bleiben erreichbar, und geteiltes Tunneling sowie Routen an Tor vorbei werden nicht genutzt. Er nutzt die Windows-Firewall, schaltet die ausgehenden Ausnahmen anderer Programme ab, solange er an ist, und braucht Administratorrechte.</x:String>
   <x:String x:Key="Settings.TorOnlyModeOnStatus">An: Nur Tor erreicht das Internet, verbunden oder nicht.</x:String>
@@ -442,7 +451,7 @@
   <x:String x:Key="Settings.ClipboardProtectionHint">Löscht von OnionHop kopierte Werte nach kurzer Zeit, wenn die Zwischenablage nicht geändert wurde.</x:String>
   <x:String x:Key="Settings.PersistentHelper">Admin-Helfer aktiv halten</x:String>
   <x:String x:Key="Settings.PersistentHelperHint">Installiert einen Hintergrund-Helfer, der bei der Anmeldung startet, damit der TUN/VPN-Modus nicht bei jeder Verbindung nach Administratorrechten fragt. Standardmäßig aus; ist er aus, legt OnionHop keine Autostart-Aufgabe an.</x:String>
-  <x:String x:Key="Settings.ResetDescription">Setzt Einstellungen zurück und löscht aktuelle Sitzungszähler.</x:String>
+  <x:String x:Key="Settings.ResetDescription">Setzt Einstellungen zurück und löscht aktuelle Sitzungszähler. Deine eigenen Bridges bleiben im Scanner im Tab „Gespeichert“ erhalten.</x:String>
   <x:String x:Key="Settings.TorEngineSection">Tor-Engine</x:String>
   <x:String x:Key="Settings.TorEngine">Laufzeit-Präferenz</x:String>
   <x:String x:Key="Settings.TorEngineAutomatic">Automatisch (empfohlen)</x:String>
@@ -560,11 +569,6 @@
   <x:String x:Key="Status.ProtectionOffDetail">Der Datenverkehr nutzt aktuell den normalen Netzwerkpfad.</x:String>
   <x:String x:Key="Status.EngineClassicDetail">Die klassische Runtime ist heute aktiv.</x:String>
   <x:String x:Key="Status.EngineAutomaticDetail">Automatisch löst aktuell auf die klassische Runtime auf.</x:String>
-  <x:String x:Key="Status.UpdateChecksOff">Update-Prüfung deaktiviert</x:String>
-  <x:String x:Key="Status.UpdateChecking">Prüfe auf Updates</x:String>
-  <x:String x:Key="Status.UpdateUnknown">Update-Status nicht verfügbar</x:String>
-  <x:String x:Key="Status.UpdateAvailable">Update verfügbar: {0}</x:String>
-  <x:String x:Key="Status.UpdateCurrent">Aktuell</x:String>
   <!-- Routing rules and other strings that were English-only in every translation -->
   <x:String x:Key="Home.IpGeoCaveat">Das angezeigte Land wird aus dieser IP geschätzt und kann von deinem gewählten Austrittsland abweichen. Tor leitet trotzdem über das gewählte Austrittsland.</x:String>
   <x:String x:Key="Logs.TabBridges">Aktuelle Bridge</x:String>

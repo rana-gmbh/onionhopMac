@@ -2,6 +2,9 @@ namespace OnionHopV3.Core.Models;
 
 public sealed class UserSettings
 {
+    /// <summary>What to save as <see cref="BridgeTypeDefaultsVersion"/> next to a bridge type set by this version.</summary>
+    public const int CurrentBridgeTypeDefaultsVersion = 1;
+
     public int UiSchemaVersion { get; set; }
     public bool AutoConnect { get; set; }
     public string? AutoStartMode { get; set; }
@@ -24,6 +27,10 @@ public sealed class UserSettings
     public bool UseTorBridges { get; set; }
     public bool UseCensoredMode { get; set; }
     public string? SelectedBridgeType { get; set; }
+    // 1 once the default of "automatic" has been applied. An "obfs4" saved before that was the old
+    // default for everyone, and Smart Connect ignored it; one saved afterwards is a choice. Whoever
+    // sets SelectedBridgeType sets this too; whoever only passes the settings on leaves it as it is.
+    public int? BridgeTypeDefaultsVersion { get; set; }
     public string? BridgeSourceMode { get; set; }
     public string? CustomBridges { get; set; }
     // One-time issue #70 migration marker: saved custom bridge lines used to override every bridge
@@ -50,6 +57,9 @@ public sealed class UserSettings
     public string? UpstreamProxyPassword { get; set; }
     // Desired post-connect system-proxy state for Proxy Mode (null defaults to enabled).
     public bool? SystemProxyEnabledByDefault { get; set; }
+    // 1 once an "off" from before 3.13 has been switched on: until then "off" was saved for nearly everyone
+    // without being chosen. One saved afterwards is a choice.
+    public int? SystemProxyDefaultsVersion { get; set; }
     public int? PreferredSocksPort { get; set; }
     public int? PreferredHttpPort { get; set; }
     public bool AllowLanProxyAccess { get; set; }
@@ -96,6 +106,15 @@ public sealed class UserSettings
     public string? TorEngineMode { get; set; }
     public string? RelayRefreshInterval { get; set; }
     public string? UpdateChannel { get; set; }
+    // 1 once the update notice has been switched on: up to 3.12 the check was off by default and showed nothing
+    // when it was on, so an "off" saved before that was no choice. One saved afterwards is.
+    public int? UpdateCheckDefaultsVersion { get; set; }
+    /// <summary>The newest release GitHub has named, such as "v3.14". Shown again after a restart.</summary>
+    public string? LatestReleaseTag { get; set; }
+    /// <summary>The release whose notice the user has hidden.</summary>
+    public string? HiddenReleaseTag { get; set; }
+    /// <summary>When GitHub last answered the update check. Tries without an answer do not count.</summary>
+    public DateTimeOffset? LastUpdateCheckUtc { get; set; }
     public bool ClearSessionDataOnDisconnect { get; set; }
     public bool? DnsLeakProtectionEnabled { get; set; }
     public bool ClipboardProtectionEnabled { get; set; }

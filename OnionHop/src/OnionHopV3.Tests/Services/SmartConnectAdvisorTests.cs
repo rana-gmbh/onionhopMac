@@ -27,6 +27,33 @@ public sealed class SmartConnectAdvisorTests
         Assert.True(strategy.Options.UseTorBridges);
         Assert.Equal(OnionHopConnectOptions.BridgeSourceCustom, strategy.Options.BridgeSourceMode);
         Assert.Equal(options.CustomBridges, strategy.Options.CustomBridges);
+        Assert.Equal("obfs4", strategy.Options.SelectedBridgeType);
+
+        // "Automatic" would start the same list once per type.
+        var automatic = await advisor.BuildPlanAsync(options with { SelectedBridgeType = "automatic" }, null, System.Threading.CancellationToken.None);
+        Assert.Equal("obfs4", Assert.Single(automatic.Strategies).Options.SelectedBridgeType);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task BuildPlanAsync_custom_source_looks_up_no_address()
+    {
+        var advisor = new SmartConnectAdvisor();
+        var options = new OnionHopConnectOptions
+        {
+            BridgeSourceMode = OnionHopConnectOptions.BridgeSourceCustom,
+            CustomBridges = "obfs4 192.0.2.4:443 74FAD13168806246602538555B5521A0383A1875 cert=abc iat-mode=0",
+            SelectedBridgeType = "obfs4"
+        };
+        var asked = false;
+
+        var plan = await advisor.BuildPlanAsync(options, null, System.Threading.CancellationToken.None, _ =>
+        {
+            asked = true;
+            return System.Threading.Tasks.Task.FromResult<string?>(null);
+        });
+
+        Assert.False(asked);
+        Assert.Single(plan.Strategies);
     }
 
     [Fact]
@@ -152,6 +179,28 @@ public sealed class SmartConnectAdvisorTests
         Assert.Contains("Tor's lines", snowflake.Reason);
         Assert.Null(strategies.Single(s => s.Name == "bridge:webtunnel").Options.CountryBridgeLines);
         Assert.All(strategies, s => Assert.Equal("cn", s.Options.CensorshipCountryCode));
+    }
+
+    [Theory]
+    [InlineData(SmartConnectAdvisor.RiskLevel.Unknown)]
+    [InlineData(SmartConnectAdvisor.RiskLevel.Open)]
+    [InlineData(SmartConnectAdvisor.RiskLevel.Moderate)]
+    [InlineData(SmartConnectAdvisor.RiskLevel.Restricted)]
+    [InlineData(SmartConnectAdvisor.RiskLevel.Severe)]
+    public void The_pinned_exit_relay_is_kept_on_every_strategy(SmartConnectAdvisor.RiskLevel risk)
+    {
+        const string fingerprint = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+        var options = new OnionHopConnectOptions { ExitNodeFingerprint = fingerprint, StrictManualExitNodeFingerprint = false };
+
+        var strategies = SmartConnectAdvisor.BuildStrategiesForRisk(options, risk, ["webtunnel", "snowflake"]);
+
+        Assert.Contains(strategies, s => s.Name == "direct");
+        Assert.Contains(strategies, s => s.Name == "bridge:webtunnel");
+        Assert.All(strategies, s =>
+        {
+            Assert.Equal(fingerprint, s.Options.ExitNodeFingerprint);
+            Assert.False(s.Options.StrictManualExitNodeFingerprint);
+        });
     }
 
     [Fact]

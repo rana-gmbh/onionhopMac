@@ -14,6 +14,7 @@ using Material.Icons;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using OnionHopV3.App.Services;
 
@@ -28,6 +29,8 @@ public partial class App : Application
     private NativeMenuItem? _trayExitItem;
     private bool _allowShutdown;
     private BrowserExtensionBridgeServer? _browserExtensionBridgeServer;
+    // Kept, because a registration without a reference is collected and then does nothing.
+    private PosixSignalRegistration[] _stopSignals = [];
     private readonly Dictionary<string, WindowIcon> _statusIcons = new();
 
     public override void Initialize()
@@ -54,7 +57,28 @@ public partial class App : Application
                 DataContext = shell,
             };
 
-            desktop.ShutdownRequested += (_, _) => _allowShutdown = true;
+            // Windows and macOS ask here when they shut down or the user logs off, and do not wait long.
+            desktop.ShutdownRequested += (_, _) =>
+            {
+                _allowShutdown = true;
+                shell.State.RestoreSystemProxy();
+            };
+
+            void Quit() => Dispatcher.UIThread.Post(() =>
+            {
+                _allowShutdown = true;
+                desktop.Shutdown();
+            });
+
+            if (!OperatingSystem.IsWindows())
+            {
+                _stopSignals =
+                [
+                    .. new[] { PosixSignal.SIGTERM, PosixSignal.SIGHUP, PosixSignal.SIGINT }.Select(signal =>
+                        PosixSignalRegistration.Create(signal, context => OnStopSignal(context, shell.State.RestoreSystemProxy, Quit)))
+                ];
+            }
+
             Program.IpcMessageHandler = message =>
             {
                 if (string.Equals(message, "show", StringComparison.OrdinalIgnoreCase))
@@ -65,11 +89,7 @@ public partial class App : Application
 
                 if (string.Equals(message, "shutdown", StringComparison.OrdinalIgnoreCase))
                 {
-                    Dispatcher.UIThread.Post(() =>
-                    {
-                        _allowShutdown = true;
-                        desktop.Shutdown();
-                    });
+                    Quit();
                     return Task.CompletedTask;
                 }
 
@@ -106,6 +126,8 @@ public partial class App : Application
             ApplyStartupMinimize(desktop, shell);
             StartBrowserExtensionBridgeAfterFirstFrame(shell);
 
+            // First: an OnionHop that is opened while this one closes would ask it to show its window.
+            desktop.Exit += (_, _) => Program.StopSingleInstanceIpcServer();
             desktop.Exit += (_, _) => shell.Dispose();
             desktop.Exit += (_, _) =>
             {
@@ -118,6 +140,18 @@ public partial class App : Application
         }
 
         base.OnFrameworkInitializationCompleted();
+    }
+
+    /// <summary>
+    /// A logout, `kill` and systemd end the app with a signal on Linux and macOS. The runtime's default ends
+    /// the process on the spot, which left the system proxy pointing at a Tor that was gone. The proxy is
+    /// restored on this thread, before the window is asked to close, in case that hangs.
+    /// </summary>
+    internal static void OnStopSignal(PosixSignalContext context, Action restoreSystemProxy, Action quit)
+    {
+        context.Cancel = true;
+        restoreSystemProxy();
+        quit();
     }
 
     // FlowDirection is an inherited layout property, so setting it on each top-level window flips the
@@ -347,6 +381,8 @@ public partial class App : Application
         {
             return;
         }
+
+        desktop.MainWindow.Activated += (_, _) => shell.State.OnWindowActivated();
 
         desktop.MainWindow.Closing += (_, e) =>
         {

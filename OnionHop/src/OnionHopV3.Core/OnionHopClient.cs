@@ -97,7 +97,11 @@ public sealed class OnionHopClient : IDisposable
     private readonly DependencyManager _deps = new();
     private readonly TorBridgeManager _bridgeManager;
     private readonly IProxyService _proxyService = PlatformHelper.CreateProxyService();
+    private readonly object _proxyRestoreLock = new();
     private readonly IDnsProxyService _onionDnsProxyService = PlatformHelper.CreateDnsProxyService();
+    // This client may have set a DNS rule and not taken it back. The rule is there for the whole computer,
+    // so one that another OnionHop set, which may be connected, is not ours to remove.
+    private volatile bool _dnsRuleMayBeSet;
     private readonly IKillSwitchService _killSwitchService = PlatformHelper.CreateKillSwitchService();
     private readonly HttpProxyBridgeService _httpProxyBridgeService;
     private readonly TorNodeDatabaseService _nodeDatabaseService = new();
@@ -106,10 +110,25 @@ public sealed class OnionHopClient : IDisposable
     private readonly TorService _torService;
     private readonly OnionServiceStore _onionServiceStore = new();
 
-    // Tunnel check (#83). The last public IP seen while NOT connected is the baseline: if a fresh
-    // connection made after the tunnel is up still leaves with it, the tunnel is not carrying traffic.
+    // This computer's own address, as looked up without Tor. Home shows it while disconnected, and it
+    // is the tunnel check's baseline (#83): if a fresh connection made after the tunnel is up still
+    // leaves with it, the tunnel is not carrying traffic.
     private static readonly TimeSpan TunnelRecheckInterval = TimeSpan.FromSeconds(60);
-    private string? _lastKnownDirectIp;
+    private readonly object _directIpLock = new();
+    private DirectIpState _directIp = DirectIpState.Unknown;
+
+    // The last own address any lookup found, however old. It cannot prove that the tunnel works, but a
+    // connection that leaves with it did not go through Tor.
+    private volatile string? _lastOwnIp;
+
+    // Set from just before a tunnel starts until the teardown is through. What a direct lookup sees
+    // in between can be the Tor exit, so it must not be recorded as this computer's own address. The
+    // counter catches a tunnel that starts while a lookup is running.
+    private volatile bool _tunnelMayBeUp;
+    // The helper of the last tunnel was gone when the session ended, so nobody stopped the tunnel. Without
+    // its Tor it lets nothing through, also after the session.
+    private volatile bool _tunnelLeft;
+    private int _tunnelSerial;
     private TunnelCheckState _tunnelCheck = TunnelCheckState.NotApplicable;
     private DateTime _lastTunnelCheckUtc = DateTime.MinValue;
     private int _tunnelCheckRunning;
@@ -144,6 +163,8 @@ public sealed class OnionHopClient : IDisposable
     private volatile int _bootstrapPercent;
     // The text of the last bootstrap step ("Connecting to a relay"), so a timeout can say where it stopped.
     private volatile string? _bootstrapSummary;
+    // Tor was started again within the same attempt, which then gets its whole time budget back.
+    private volatile bool _restartAttemptClock;
     private string _currentIp = "--.--.--.--";
 
     private bool _dependencyDownloadInProgress;
@@ -161,11 +182,17 @@ public sealed class OnionHopClient : IDisposable
     private readonly List<TcpRelay> _lanShareRelays = [];
     private int? _activeDnsPort;
     private string? _activeDnsBindAddress;
+    // Whether a bridge of this session is found by its name, see ShouldRouteAllDnsNow.
+    private bool _bridgesNeedLookups;
     private string _activeTorEngine = OnionHopConnectOptions.TorEngineClassic;
     private string _activeVpnCoreMode = OnionHopConnectOptions.TunCoreSingBox;
     private bool _macNetworkExtensionActive;
     private VpnLaunchConfig? _preparedMacVpnLaunchConfig;
 
+    // How often the monitor asks the administrator helper about the tunnel. Shorter in tests.
+    internal TimeSpan AdminVpnMonitorInterval { get; set; } = TimeSpan.FromSeconds(3);
+    // One late answer (30 seconds) can be a computer that was busy. After the second, the helper hangs.
+    private const int MaxMissedHelperAnswers = 2;
     private CancellationTokenSource? _adminVpnMonitorCts;
     private readonly object _bridgeFailureLock = new();
     private readonly Queue<DateTimeOffset> _recentTorProxyFailures = new();
@@ -177,6 +204,8 @@ public sealed class OnionHopClient : IDisposable
     // the tunnel has been rebuilt IPv4-only so the fallback is only attempted a single time.
     private bool _sawTunIpv6AddressFailure;
     private bool _tunIpv6FallbackApplied;
+    // Cancels a tunnel restart that is still running when the session ends.
+    private CancellationTokenSource? _tunnelRestartCts;
 
     public OnionHopClient(string? baseDirectory = null)
     {
@@ -787,8 +816,24 @@ public sealed class OnionHopClient : IDisposable
         }
     }
 
+    /// <summary>
+    /// The last connect ended because the pinned exit relay is not in Tor's relay list, or is no exit.
+    /// No other way into Tor helps then, so Smart Connect stops instead of trying the rest.
+    /// </summary>
+    public bool PinnedExitUnavailable { get; private set; }
+
+    /// <summary>
+    /// The last connect failed over something on this computer, before Tor was started or after Tor had
+    /// connected: no internet, a missing component, a declined permission prompt, the tunnel. That says
+    /// nothing about whether this way into Tor gets through here, so Smart Connect does not remember it.
+    /// </summary>
+    public bool FailedOutsideTor { get; private set; }
+
+    private sealed class PinnedExitUnavailableException(string message) : InvalidOperationException(message);
+
     public async Task ConnectAsync(OnionHopConnectOptions options, CancellationToken token)
     {
+        PinnedExitUnavailable = false;
         StartupLogger.Write("OnionHopClient.ConnectAsync: Starting...");
         
         if (_isConnecting)
@@ -804,6 +849,32 @@ public sealed class OnionHopClient : IDisposable
             return;
         }
 
+        FailedOutsideTor = true;
+        try
+        {
+            await ConnectCoreAsync(options, token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // Only the steps before Tor is started end up here (the component check and download, the
+            // port choice). Left alone, the client would stay "connecting" and refuse every later connect.
+            var message = ex is OperationCanceledException && token.IsCancellationRequested
+                ? "Connection canceled."
+                : $"Failed to connect: {ex.Message}";
+            RaiseLog(message);
+            SetStatus(
+                isConnecting: false,
+                isConnected: false,
+                isDisconnecting: false,
+                connectionStatus: "Disconnected",
+                statusMessage: message,
+                progress: 0);
+        }
+    }
+
+    private async Task ConnectCoreAsync(OnionHopConnectOptions options, CancellationToken token)
+    {
+        options = WithoutUnansweredDns(options, RaiseLog);
         ClearPreparedMacVpnLaunchConfig();
 
         // Gate the at-logon persistent admin helper to the opt-in setting (default false). When false,
@@ -1000,6 +1071,7 @@ public sealed class OnionHopClient : IDisposable
         using var stopDeadlineWatch = new CancellationTokenSource();
         _bootstrapPercent = 0;
         _bootstrapSummary = null;
+        _restartAttemptClock = false;
         if (progressAwareDeadline)
         {
             _ = WatchAttemptDeadlineAsync(connectTimeout!.Value, timeoutCts, stopDeadlineWatch.Token);
@@ -1031,6 +1103,8 @@ public sealed class OnionHopClient : IDisposable
 
         try
         {
+            RenewTunnelCheckBaseline(options);
+
             if (lanShareError != null)
             {
                 throw new InvalidOperationException(lanShareError);
@@ -1043,11 +1117,31 @@ public sealed class OnionHopClient : IDisposable
             // session's (now dead, per-session) ports, breaking all browsing - in TUN mode nothing
             // would ever correct it ("connected but no websites load"). Heal our own leftovers before
             // this connect; foreign proxies are never touched.
-            _proxyService.ClearStaleTorProxy(RaiseLog);
+            ClearDeadSystemProxy();
 
-            var resolvedOptions = await StartTorWithBridgeFallbackAsync(options, timeoutCts.Token).ConfigureAwait(false);
+            OnionHopConnectOptions resolvedOptions;
+            FailedOutsideTor = false;
+            try
+            {
+                resolvedOptions = await StartTorWithBridgeFallbackAsync(options, timeoutCts.Token).ConfigureAwait(false);
+            }
+            catch (PinnedExitUnavailableException ex) when (!options.StrictManualExitNodeFingerprint)
+            {
+                // "Strict" is off, so the user allows another exit. Tor has no such fallback of its own
+                // (StrictNodes does not apply to ExitNodes): start it again without the pinned relay.
+                RaiseLog($"Note: {ex.Message}");
+                await CleanupFailedBridgeAttemptAsync().ConfigureAwait(false);
+                _bootstrapPercent = 0;
+                _bootstrapSummary = null;
+                _restartAttemptClock = true;
+                resolvedOptions = await StartTorWithBridgeFallbackAsync(
+                    options with { ExitNodeFingerprint = null }, timeoutCts.Token).ConfigureAwait(false);
+            }
+
+            FailedOutsideTor = true;
             _activeOptions = resolvedOptions;
 
+            var allDnsOverTor = false;
             if (resolvedOptions.OnionDnsProxyEnabled)
             {
                 if (ShouldManageOnionDnsInsideMacTun(resolvedOptions))
@@ -1070,13 +1164,16 @@ public sealed class OnionHopClient : IDisposable
                     // traffic is always direct there -> full DNS-over-Tor must NOT be applied (otherwise
                     // every app's name resolution is pinned to Tor while its traffic stays direct, which
                     // is exactly the "network stops working for all programs" regression we are fixing).
+                    //
+                    // And not with bridges that are found by a name, see ShouldRouteAllDnsNow.
                     var systemProxyActive = UsesSystemProxyScope(resolvedOptions) && resolvedOptions.ApplySystemProxyOnConnect;
-                    var routeAllDns = ShouldRouteAllSystemDnsOverTor(resolvedOptions, IsTunMode(resolvedOptions));
+                    var routeAllDns = ShouldRouteAllDnsNow(resolvedOptions);
                     if (resolvedOptions.FullDnsOverTor && !routeAllDns && !IsTunMode(resolvedOptions) && !systemProxyActive)
                     {
                         RaiseLog("DNS leak protection is on but the system proxy is off, so system-wide DNS-over-Tor is not applied (it would break name resolution while traffic is direct). Turn the system proxy ON to route DNS through Tor too.");
                     }
 
+                    _dnsRuleMayBeSet = true;
                     if (OperatingSystem.IsWindows() && !PlatformHelper.IsAdministrator())
                     {
                         var enabled = await _adminHelper.EnableOnionDnsProxyAsync(_activeDnsBindAddress!, routeAllDns).ConfigureAwait(false);
@@ -1088,13 +1185,16 @@ public sealed class OnionHopClient : IDisposable
                                 : $"DNS-over-Tor could not be enabled by the privileged helper: {reason}");
                         }
 
+                        allDnsOverTor = routeAllDns;
                         RaiseLog(routeAllDns
                             ? $"Full DNS-over-Tor leak protection enabled (helper-managed, nameserver={_activeDnsBindAddress})."
                             : $".onion DNS proxying enabled (helper-managed, nameserver={_activeDnsBindAddress}).");
                     }
                     else
                     {
-                        _onionDnsProxyService.Enable(_activeDnsBindAddress!, routeAllDns, RaiseLog);
+                        // Linux and macOS only have the rule for .onion.
+                        allDnsOverTor = _onionDnsProxyService.Enable(_activeDnsBindAddress!, routeAllDns, RaiseLog)
+                                        && routeAllDns && OperatingSystem.IsWindows();
                     }
                 }
             }
@@ -1182,7 +1282,7 @@ public sealed class OnionHopClient : IDisposable
                     {
                         var systemHttpPort = UsesSocksOnlySystemProxyScope(resolvedOptions) ? null : _activeHttpPort;
                         _proxyService.ApplyTorProxy(_activeSocksPort, systemHttpPort, RaiseLog);
-                        if (systemHttpPort is null)
+                        if (systemHttpPort is null && _proxyService.IsApplied)
                         {
                             RaiseLog($"System proxy SOCKS browser/.onion mode enabled (socks={_activeProxyBindAddress}:{_activeSocksPort}).");
                         }
@@ -1204,18 +1304,20 @@ public sealed class OnionHopClient : IDisposable
                     "Privacy notice (Proxy Mode): the system proxy only routes proxy-aware app traffic through Tor. " +
                     "WebRTC, QUIC/HTTP3 (UDP), and apps that ignore the system proxy can still expose your real IP " +
                     "and are a common reason some geo-blocked or sanctioned sites fail to load. " +
-                    (resolvedOptions.FullDnsOverTor
-                        && UsesSystemProxyScope(resolvedOptions)
-                        && resolvedOptions.ApplySystemProxyOnConnect
+                    (allDnsOverTor
                         ? "DNS is forced through Tor (DNS leak protection). "
-                        : resolvedOptions.FullDnsOverTor
-                            ? "System DNS is left direct in this mode, so only apps pointed at the SOCKS port get Tor DNS (full DNS-over-Tor needs the system proxy ON). "
-                            : "DNS may leak (DNS leak protection is off). ") +
+                        : !resolvedOptions.FullDnsOverTor
+                            ? "DNS may leak (DNS leak protection is off). "
+                            : UsesSystemProxyScope(resolvedOptions) && resolvedOptions.ApplySystemProxyOnConnect
+                                ? "DNS may leak (names that apps do not send through the proxy are looked up on your network). "
+                                : "System DNS is left direct in this mode, so only apps pointed at the SOCKS port get Tor DNS (full DNS-over-Tor needs the system proxy ON). ") +
                     "For leak-free routing (no WebRTC/DNS/IP leaks), use TUN/VPN Mode (Admin), or disable WebRTC in your browser " +
                     "(Firefox: media.peerconnection.enabled=false; Chromium: a WebRTC-leak-prevent extension).");
             }
 
             _isConnected = true;
+            // A direct lookup may have filled this in while connecting. It is not the exit's address.
+            _currentIp = "Resolving...";
             // Clear the connecting flag here rather than only in the finally below. Everything after
             // this point (the IP refresh, the geo cache warm-up) runs with the connection already up,
             // and leaving both flags set meant a runtime that died in that window hit DisconnectAsync's
@@ -1231,7 +1333,7 @@ public sealed class OnionHopClient : IDisposable
                         ? "Tor is running. xray compatibility proxy is active (browser traffic via Tor)."
                     : "Tor is running. VPN tunnel is active (all traffic via Tor).")
                 : UsesSystemProxyScope(resolvedOptions)
-                    ? (resolvedOptions.ApplySystemProxyOnConnect
+                    ? (_proxyService.IsApplied
                         ? "Tor is running. System proxy mode is active."
                         : "Tor is running. System proxy is off (apps can use the SOCKS port directly).")
                     : "Tor is running. Local proxy mode is active (configure apps manually).";
@@ -1281,6 +1383,7 @@ public sealed class OnionHopClient : IDisposable
         }
         catch (Exception ex)
         {
+            PinnedExitUnavailable = ex is PinnedExitUnavailableException;
             RaiseLog($"Connect failed: {ex.Message}");
             await DisconnectCoreAsync(disableStatusUpdate: true).ConfigureAwait(false);
             SetStatus(
@@ -1320,6 +1423,13 @@ public sealed class OnionHopClient : IDisposable
             {
                 await Task.Delay(TimeSpan.FromSeconds(1), stop).ConfigureAwait(false);
                 var now = DateTime.UtcNow;
+                if (_restartAttemptClock)
+                {
+                    _restartAttemptClock = false;
+                    started = now;
+                    lastProgressUtc = now;
+                }
+
                 var percent = _bootstrapPercent;
                 // Any change counts: a lower number means Tor started over (the automatic-bridge
                 // fallback moving to its next transport), which is activity too.
@@ -1446,8 +1556,11 @@ public sealed class OnionHopClient : IDisposable
             }
             else if (OperatingSystem.IsWindows())
             {
+                // A helper that hangs or has just crashed still counts as connected here. The first
+                // command finds out and drops it, and the second one then starts a new helper.
                 if (!await _adminHelper.EnsureConnectedAsync().ConfigureAwait(false)
-                    || !await _adminHelper.EnableKillSwitchAsync().ConfigureAwait(false))
+                    || !(await _adminHelper.EnableKillSwitchAsync().ConfigureAwait(false)
+                         || (!_adminHelper.IsConnected && await _adminHelper.EnableKillSwitchAsync().ConfigureAwait(false))))
                 {
                     _killSwitchHolding = false;
                     RaiseLog("Kill switch could not be enabled (admin helper unavailable).");
@@ -1642,6 +1755,172 @@ public sealed class OnionHopClient : IDisposable
         }
     }
 
+    // Shown on Home. The app has them in all its languages (RuntimeStatusResourceMap).
+    public const string DnsRuleLeftMessage =
+        "A DNS rule left by an earlier session keeps programs from finding websites. " +
+        "Press Connect and allow the Windows permission prompt, and OnionHop removes it.";
+    public const string DnsRuleRemovedMessage =
+        "Removed a DNS rule that an earlier session had left behind. Name lookups work again.";
+    public const string TunnelLeftMessage =
+        "The administrator helper stopped, and its tunnel may still be running. If no website opens, " +
+        "press Connect and allow the Windows permission prompt, and OnionHop ends it.";
+
+    /// <summary>
+    /// Ends a tunnel that ran on after its helper had crashed. This brings up a permission prompt, so it is
+    /// for the moment in which the user presses Connect.
+    /// </summary>
+    public async Task EndLeftoverTunnelAsync()
+    {
+        if (_tunnelLeft && await _adminHelper.StopVpnAsync(alsoLeftover: true).ConfigureAwait(false))
+        {
+            _tunnelLeft = false;
+        }
+    }
+
+    /// <summary>
+    /// Removes the DNS rule of a session that ended in a crash or a power cut. As long as it is there,
+    /// no program on this computer can look up a name, because the Tor it points to is gone. Without
+    /// <paramref name="mayAskForPermission"/> this only uses the administrator rights that are there.
+    /// Returns true when the rule is still there.
+    /// </summary>
+    public async Task<bool> RemoveLeftoverDnsRuleAsync(bool mayAskForPermission)
+    {
+        if (_isConnected || _isConnecting || !await Task.Run(_onionDnsProxyService.IsRuleLeftOver).ConfigureAwait(false))
+        {
+            return false;
+        }
+
+        if (!OperatingSystem.IsWindows() || PlatformHelper.IsAdministrator())
+        {
+            await Task.Run(() => _onionDnsProxyService.Disable(RaiseLog)).ConfigureAwait(false);
+        }
+        else
+        {
+            _ = mayAskForPermission
+                ? await _adminHelper.DisableOnionDnsProxyAsync().ConfigureAwait(false)
+                : await _adminHelper.DisableOnionDnsProxyIfAvailableAsync().ConfigureAwait(false);
+        }
+
+        var isLeft = await Task.Run(_onionDnsProxyService.IsRuleLeftOver).ConfigureAwait(false);
+        if (_isConnected || _isConnecting)
+        {
+            return false;
+        }
+
+        _statusMessage = isLeft ? DnsRuleLeftMessage : DnsRuleRemovedMessage;
+        RaiseLog(_statusMessage);
+        PublishStatus();
+        return isLeft;
+    }
+
+    /// <summary>
+    /// Clears the system proxy of a session that ended in a crash or a power cut (Windows). As long as it is
+    /// set, no browser can open a website, because the Tor it points to is gone.
+    /// </summary>
+    public void ClearLeftoverSystemProxy()
+    {
+        if (!_isConnected && !_isConnecting)
+        {
+            ClearDeadSystemProxy();
+        }
+    }
+
+    /// <summary>
+    /// Ends the tunnel of an OnionHop with administrator rights that crashed (Windows). Tor is gone by then,
+    /// so the whole computer is offline while it runs. With <paramref name="killSwitch"/> the block of the
+    /// kill switch takes its place, so nothing gets out until the user restores the internet or connects.
+    /// </summary>
+    public void EndTunnelLeftByCrash(bool killSwitch)
+    {
+        if (!OperatingSystem.IsWindows() || _isConnected || _isConnecting)
+        {
+            return;
+        }
+
+        if (!PlatformHelper.IsAdministrator())
+        {
+            if (WindowsLeftoverTunnel.FindCores().Count > 0 && WindowsLeftoverTunnel.HasAdapter(VpnService.TunInterfaceName))
+            {
+                // Connect ends it, with the permission of the user.
+                _tunnelLeft = true;
+                _statusMessage = TunnelLeftMessage;
+                RaiseLog(_statusMessage);
+                PublishStatus();
+            }
+
+            return;
+        }
+
+        var cores = VpnService.FindLeftoverCores(_baseDir);
+        if (cores.Count == 0)
+        {
+            return;
+        }
+
+        if (killSwitch)
+        {
+            _killSwitchHolding = true;
+            _killSwitchService.EnableEmergencyBlock(RaiseLog);
+            _killSwitchHolding = _killSwitchService.IsEmergencyBlockActive();
+        }
+
+        foreach (var core in cores)
+        {
+            using (core)
+            {
+                try
+                {
+                    core.Kill(entireProcessTree: true);
+                    core.WaitForExit(3000);
+                    RaiseLog("Ended a tunnel that was left running by an earlier session.");
+                }
+                catch (Exception ex)
+                {
+                    RaiseLog($"A tunnel left by an earlier session could not be ended: {ex.Message}");
+                }
+            }
+        }
+
+        PublishStatus();
+    }
+
+    /// <summary>
+    /// For the installer and the uninstaller, which have administrator rights, once OnionHop is closed:
+    /// removes what a crashed session can leave in the settings of Windows. With <paramref name="everything"/>
+    /// (an uninstall) also what is there on purpose, because nobody would be there to remove it later.
+    /// </summary>
+    public void RemoveLeftovers(bool everything)
+    {
+        if (!OperatingSystem.IsWindows() || !PlatformHelper.IsAdministrator())
+        {
+            return;
+        }
+
+        ClearLeftoverSystemProxy();
+        _onionDnsProxyService.Disable(RaiseLog);
+        if (everything)
+        {
+            EndTunnelLeftByCrash(killSwitch: false);
+            _killSwitchService.DisableEmergencyBlock(RaiseLog);
+        }
+    }
+
+    // The proxy of another OnionHop that is connected stays: without it, traffic would go out directly there.
+    private void ClearDeadSystemProxy()
+    {
+        try
+        {
+            if (WindowsProxyService.IsDeadOnionHopProxy(_proxyService.GetEnabledSystemProxy()))
+            {
+                _proxyService.ClearStaleTorProxy(RaiseLog);
+            }
+        }
+        catch (Exception ex)
+        {
+            StartupLogger.Write($"Could not look for a leftover system proxy: {ex.Message}");
+        }
+    }
+
     /// <summary>
     /// True when the system proxy is currently pointed at Tor.
     /// </summary>
@@ -1670,11 +1949,38 @@ public sealed class OnionHopClient : IDisposable
         try
         {
             var httpPort = UsesSocksOnlySystemProxyScope(options) ? null : _activeHttpPort;
-            _proxyService.ReapplyIfLost(_activeSocksPort, httpPort, RaiseLog);
+            lock (_proxyRestoreLock)
+            {
+                _proxyService.ReapplyIfLost(_activeSocksPort, httpPort, RaiseLog);
+            }
         }
         catch
         {
             // A watchdog must never be the thing that breaks a working session.
+        }
+    }
+
+    /// <summary>
+    /// Puts back the proxy setting from before the session. This comes first whenever a session or the app
+    /// ends: a system that shuts down kills the app after a few seconds, however far it got with stopping
+    /// Tor. Several threads may call it at once then.
+    /// </summary>
+    public void RestoreSystemProxy()
+    {
+        try
+        {
+            lock (_proxyRestoreLock)
+            {
+                if (_proxyService.IsApplied)
+                {
+                    _proxyService.RestorePreviousProxy(RaiseLog);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            StartupLogger.Write($"Failed to restore the system proxy: {ex.Message}");
+            RaiseLog($"Could not restore the system proxy: {ex.Message}");
         }
     }
 
@@ -1684,6 +1990,7 @@ public sealed class OnionHopClient : IDisposable
     /// </summary>
     public bool CanToggleSystemProxy =>
         _isConnected &&
+        !_isDisconnecting &&
         IsTorRuntimeRunning &&
         _activeOptions is { } options &&
         !IsTunMode(options) &&
@@ -1696,7 +2003,7 @@ public sealed class OnionHopClient : IDisposable
     /// </summary>
     public bool SetSystemProxyEnabled(bool enable)
     {
-        if (_activeOptions is not { } options || !_isConnected || !IsTorRuntimeRunning)
+        if (_activeOptions is not { } options || !_isConnected || _isDisconnecting || !IsTorRuntimeRunning)
         {
             return false;
         }
@@ -1708,30 +2015,45 @@ public sealed class OnionHopClient : IDisposable
             return false;
         }
 
-        if (enable)
+        bool changed;
+        lock (_proxyRestoreLock)
         {
-            if (!_proxyService.IsApplied)
+            if (enable && (!_isConnected || _isDisconnecting))
+            {
+                // The session ended while this waited, and nobody would restore the proxy any more.
+                return false;
+            }
+
+            changed = _proxyService.IsApplied != enable;
+            if (changed && enable)
             {
                 var systemHttpPort = UsesSocksOnlySystemProxyScope(options) ? null : _activeHttpPort;
                 _proxyService.ApplyTorProxy(_activeSocksPort, systemHttpPort, RaiseLog);
-                // Re-apply DNS-over-Tor together with the proxy so name resolution and traffic stay
-                // consistent.
-                _ = ApplyOnionDnsProxyAsync();
-                RaiseLog("System proxy re-enabled: system traffic and DNS are routed through Tor again (Tor stayed connected).");
             }
-        }
-        else
-        {
-            if (_proxyService.IsApplied)
+            else if (changed)
             {
                 _proxyService.RestorePreviousProxy(RaiseLog);
-                // Critical: also lift the system-wide DNS-over-Tor rule. Otherwise DNS stays pinned to
-                // Tor's resolver while traffic goes direct (or via a separate VPN), which breaks name
-                // resolution entirely ("no site loads"). DNS follows the proxy state.
-                _ = DisableOnionDnsProxyAsync();
-                RaiseLog("System proxy disabled while Tor stays connected: system traffic and DNS now go direct. " +
-                         $"Apps pointed at SOCKS 127.0.0.1:{_activeSocksPort} (or HTTP {_activeHttpPort?.ToString() ?? "off"}) still use Tor.");
             }
+        }
+
+        if (changed && enable)
+        {
+            // Re-apply DNS-over-Tor together with the proxy so name resolution and traffic stay
+            // consistent.
+            _ = ApplyOnionDnsProxyAsync();
+            if (_proxyService.IsApplied)
+            {
+                RaiseLog("System proxy re-enabled: programs that use it go through Tor again (Tor stayed connected).");
+            }
+        }
+        else if (changed)
+        {
+            // Critical: also lift the system-wide DNS-over-Tor rule. Otherwise DNS stays pinned to
+            // Tor's resolver while traffic goes direct (or via a separate VPN), which breaks name
+            // resolution entirely ("no site loads"). DNS follows the proxy state.
+            _ = RemoveDnsRuleAsync();
+            RaiseLog("System proxy disabled while Tor stays connected: system traffic and DNS now go direct. " +
+                     $"Apps pointed at SOCKS 127.0.0.1:{_activeSocksPort} (or HTTP {_activeHttpPort?.ToString() ?? "off"}) still use Tor.");
         }
 
         PublishStatus();
@@ -1754,16 +2076,17 @@ public sealed class OnionHopClient : IDisposable
             return;
         }
 
-        var routeAllDns = options.FullDnsOverTor && !IsTunMode(options);
+        var routeAllDns = ShouldRouteAllDnsNow(options with { ApplySystemProxyOnConnect = true });
+        _dnsRuleMayBeSet = true;
         try
         {
-            if (OperatingSystem.IsWindows() && !PlatformHelper.IsAdministrator())
+            var enabled = OperatingSystem.IsWindows() && !PlatformHelper.IsAdministrator()
+                ? await _adminHelper.EnableOnionDnsProxyAsync(_activeDnsBindAddress!, routeAllDns).ConfigureAwait(false)
+                : _onionDnsProxyService.Enable(_activeDnsBindAddress!, routeAllDns, RaiseLog);
+            if (!enabled && routeAllDns && OperatingSystem.IsWindows())
             {
-                await _adminHelper.EnableOnionDnsProxyAsync(_activeDnsBindAddress!, routeAllDns).ConfigureAwait(false);
-            }
-            else
-            {
-                _onionDnsProxyService.Enable(_activeDnsBindAddress!, routeAllDns, RaiseLog);
+                RaiseLog("WARNING: DNS leak protection could not be switched on again. Programs that look up names themselves ask your " +
+                         $"network's DNS until you connect again. {_adminHelper.LastFailure}".TrimEnd());
             }
         }
         catch (Exception ex)
@@ -1772,18 +2095,22 @@ public sealed class OnionHopClient : IDisposable
         }
     }
 
-    private async Task DisableOnionDnsProxyAsync()
+    private async Task RemoveDnsRuleAsync()
     {
-        if (_activeOptions?.OnionDnsProxyEnabled != true)
+        if (!_dnsRuleMayBeSet)
         {
             return;
         }
 
+        _dnsRuleMayBeSet = false;
         try
         {
             if (OperatingSystem.IsWindows() && !PlatformHelper.IsAdministrator())
             {
-                await _adminHelper.DisableOnionDnsProxyIfAvailableAsync().ConfigureAwait(false);
+                if (!await _adminHelper.DisableOnionDnsProxyIfAvailableAsync().ConfigureAwait(false))
+                {
+                    _dnsRuleMayBeSet = true;
+                }
             }
             else
             {
@@ -2035,7 +2362,8 @@ public sealed class OnionHopClient : IDisposable
                 return;
             }
 
-            var verdict = TunnelCheckVerdict(_lastKnownDirectIp, seen);
+            var baseline = DirectIp.Ip;
+            var verdict = TunnelCheckVerdict(baseline, _lastOwnIp, seen);
 
             // A bypass rule (site, IP range, country or category) sends some destinations direct on
             // purpose, and the lookup service can be one of them: a country rule for the US covers
@@ -2063,11 +2391,11 @@ public sealed class OnionHopClient : IDisposable
                     _ when explainedByRules =>
                         "Tunnel check inconclusive: the test connection went out directly, but your routing rules send some " +
                         "destinations direct on purpose and the test service may be one of them.",
-                    _ => _lastKnownDirectIp == null
-                        ? "Tunnel check skipped: OnionHop had not seen this computer's own IP before connecting, so there is nothing to compare against."
+                    _ => baseline == null
+                        ? "Tunnel check skipped: OnionHop had not seen this computer's own IP shortly before connecting, so there is nothing to compare against."
                         : "Tunnel check could not complete (the lookup failed). It will retry."
                 });
-                if (verdict == TunnelCheckState.Unverifiable && !explainedByRules && _lastKnownDirectIp != null)
+                if (verdict == TunnelCheckState.Unverifiable && !explainedByRules && baseline != null)
                 {
                     LogLinuxFirewallHintOnce(options);
                 }
@@ -2092,6 +2420,14 @@ public sealed class OnionHopClient : IDisposable
     /// compare fairly - no baseline, a failed lookup, or an IPv4 baseline against an IPv6 answer - is
     /// reported as unverifiable rather than guessed, so the warning never fires on a technicality.
     /// </summary>
+    internal static TunnelCheckState TunnelCheckVerdict(string? baselineIp, string? lastOwnIp, string? seenIp)
+    {
+        var verdict = TunnelCheckVerdict(baselineIp, seenIp);
+        return verdict == TunnelCheckState.Unverifiable && TunnelCheckVerdict(lastOwnIp, seenIp) == TunnelCheckState.Leaking
+            ? TunnelCheckState.Leaking
+            : verdict;
+    }
+
     internal static TunnelCheckState TunnelCheckVerdict(string? baselineIp, string? seenIp)
     {
         if (!IPAddress.TryParse(baselineIp?.Trim(), out var baseline)
@@ -2225,17 +2561,16 @@ public sealed class OnionHopClient : IDisposable
                 return;
             }
 
-            ip = await IpLookupService.TryFetchDirectIpAsync(RaiseLog, cts.Token).ConfigureAwait(false);
+            ip = await LookUpDirectIpAsync(RaiseLog, cts.Token).ConfigureAwait(false);
             RaiseLog($"IP check via DIRECT (not through Tor): result='{MaskIpForLog(ip)}'");
+            if (_isConnected && IsTorRuntimeRunning)
+            {
+                // A connect finished meanwhile and looks up the exit itself.
+                return;
+            }
+
             if (!string.IsNullOrWhiteSpace(ip))
             {
-                if (!_isConnected)
-                {
-                    // Only a lookup made while disconnected tells us the machine's own address, which
-                    // is what the tunnel check compares against.
-                    _lastKnownDirectIp = ip;
-                }
-
                 _currentIp = ip;
                 if (updateStatusMessage)
                 {
@@ -2262,6 +2597,130 @@ public sealed class OnionHopClient : IDisposable
                 _statusMessage = "IP lookup timed out.";
             }
             PublishStatus();
+        }
+    }
+
+    /// <summary>
+    /// The regular check behind the app's timer. Connected, it refreshes the exit address. Not
+    /// connected, it asks for this computer's own address only when it is needed: nothing is known
+    /// yet, the computer is on another network, or a failed lookup is due for another try. With
+    /// <paramref name="windowOpened"/> it asks only when the last answer is old.
+    /// </summary>
+    public async Task RefreshIpIfNeededAsync(bool windowOpened = false)
+    {
+        if (_isConnected)
+        {
+            await RefreshIpAsync(updateStatusMessage: false, CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+
+        if (_isConnecting || _isDisconnecting || _killSwitchHolding)
+        {
+            return;
+        }
+
+        var due = windowOpened
+            ? DirectIp.IsOld(DateTime.UtcNow)
+            : DirectIp.LookupDue(LanAddressFinder.GetNetworkFingerprint(), DateTime.UtcNow);
+        if (due)
+        {
+            // The address on screen may be the one of the previous network.
+            _currentIp = "Resolving...";
+            PublishStatus();
+            await RefreshIpAsync(updateStatusMessage: false, CancellationToken.None).ConfigureAwait(false);
+            return;
+        }
+
+        if (windowOpened)
+        {
+            return;
+        }
+
+        // Nothing to ask. Show what is known, also when Smart Connect or a connect found it.
+        var known = DirectIp;
+        if (!known.Running && !_isConnecting && !_isConnected)
+        {
+            _currentIp = known.Shown ?? "--.--.--.--";
+        }
+
+        PublishStatus();
+    }
+
+    /// <summary>
+    /// Looks up this computer's own address and remembers it for Home and the tunnel check. While a
+    /// tunnel may be up the answer is returned but not remembered. Null when the lookup failed.
+    /// </summary>
+    internal async Task<string?> LookUpDirectIpAsync(Action<string> log, CancellationToken token)
+    {
+        // Read before the flag. StartSingBoxVpnAsync sets the flag first and counts second, so a
+        // tunnel that starts at any moment after this line is noticed below.
+        var tunnelSerial = Volatile.Read(ref _tunnelSerial);
+        if (_tunnelMayBeUp)
+        {
+            return await IpLookupService.TryFetchDirectIpAsync(log, token).ConfigureAwait(false);
+        }
+
+        var network = await Task.Run(LanAddressFinder.GetNetworkFingerprint).ConfigureAwait(false);
+        lock (_directIpLock)
+        {
+            _directIp = _directIp.Starting(network);
+        }
+
+        var ip = await IpLookupService.TryFetchDirectIpAsync(log, token).ConfigureAwait(false);
+        lock (_directIpLock)
+        {
+            if (Volatile.Read(ref _tunnelSerial) == tunnelSerial)
+            {
+                _directIp = _directIp.Finished(network, ip, DateTime.UtcNow);
+                _lastOwnIp = ip ?? _lastOwnIp;
+            }
+            else
+            {
+                _directIp = _directIp.Abandoned(network);
+            }
+        }
+
+        return ip;
+    }
+
+    /// <summary>
+    /// Makes sure the tunnel check compares against an address from now, not from hours ago. Nothing
+    /// waits for the lookup: when it is not done before the tunnel starts, the check cannot confirm the
+    /// tunnel. It still notices a leak by the last address it knows.
+    /// </summary>
+    private void RenewTunnelCheckBaseline(OnionHopConnectOptions options)
+    {
+        if (!IsTunMode(options) || options.UseHybridRouting)
+        {
+            return;
+        }
+
+        var network = LanAddressFinder.GetNetworkFingerprint();
+        lock (_directIpLock)
+        {
+            if (_directIp.IsBaselineFor(network, DateTime.UtcNow))
+            {
+                return;
+            }
+
+            _directIp = DirectIpState.Unknown;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(18));
+            await LookUpDirectIpAsync(RaiseLog, cts.Token).ConfigureAwait(false);
+        });
+    }
+
+    private DirectIpState DirectIp
+    {
+        get
+        {
+            lock (_directIpLock)
+            {
+                return _directIp;
+            }
         }
     }
 
@@ -2578,6 +3037,10 @@ public sealed class OnionHopClient : IDisposable
 
     public void Dispose()
     {
+        // Tor and the tunnel are ended below. Without this, that counts as a crash, and the kill switch
+        // blocks the internet although nobody is left to lift the block.
+        _isDisconnecting = true;
+
         try
         {
             _adminVpnMonitorCts?.Cancel();
@@ -2588,33 +3051,9 @@ public sealed class OnionHopClient : IDisposable
             StartupLogger.Write($"Dispose: failed to cancel VPN monitor: {ex.Message}");
         }
 
-        try
-        {
-            if (_proxyService.IsApplied)
-            {
-                _proxyService.RestorePreviousProxy(RaiseLog);
-            }
-        }
-        catch (Exception ex)
-        {
-            StartupLogger.Write($"Dispose: failed to restore proxy: {ex.Message}");
-        }
+        RestoreSystemProxy();
 
-        try
-        {
-            if (OperatingSystem.IsWindows() && !WindowsAdmin.IsAdministrator())
-            {
-                _ = Task.Run(async () => await _adminHelper.DisableOnionDnsProxyIfAvailableAsync().ConfigureAwait(false));
-            }
-            else
-            {
-                _onionDnsProxyService.Disable(RaiseLog);
-            }
-        }
-        catch (Exception ex)
-        {
-            StartupLogger.Write($"Dispose: failed to disable DNS proxy: {ex.Message}");
-        }
+        _ = RemoveDnsRuleAsync();
 
         try
         {
@@ -2628,7 +3067,7 @@ public sealed class OnionHopClient : IDisposable
 
         try
         {
-            StopSingBoxProcess();
+            _ = StopSingBoxProcess();
         }
         catch (Exception ex)
         {
@@ -2952,6 +3391,8 @@ public sealed class OnionHopClient : IDisposable
 
     private async Task DisconnectCoreAsync(bool disableStatusUpdate)
     {
+        var tunnelStopped = Task.CompletedTask;
+        var dnsRuleRemoved = Task.CompletedTask;
         try
         {
             // Tearing the session down blocks for a while: it kills the tunnel core and waits on it,
@@ -2963,9 +3404,11 @@ public sealed class OnionHopClient : IDisposable
             // same code from background threads, so running it off the UI thread is nothing new.
             await Task.Run(() =>
             {
+                RestoreSystemProxy();
                 _httpProxyBridgeService.Stop();
                 StopLanShareRelays();
-                StopSingBoxProcess();
+                _tunnelRestartCts?.Cancel();
+                tunnelStopped = StopSingBoxProcess();
 
                 // A kill switch that has fired outlives this teardown on purpose (see
                 // _killSwitchHolding). Otherwise clear any block left over from an earlier session.
@@ -2985,23 +3428,7 @@ public sealed class OnionHopClient : IDisposable
                     }
                 }
 
-                if (_proxyService.IsApplied)
-                {
-                    _proxyService.RestorePreviousProxy(RaiseLog);
-                }
-
-                if (_activeOptions?.OnionDnsProxyEnabled == true)
-                {
-                    if (OperatingSystem.IsWindows() && !WindowsAdmin.IsAdministrator())
-                    {
-                        _ = Task.Run(async () => await _adminHelper.DisableOnionDnsProxyIfAvailableAsync().ConfigureAwait(false));
-                    }
-                    else
-                    {
-                        _onionDnsProxyService.Disable(RaiseLog);
-                    }
-                }
-
+                dnsRuleRemoved = RemoveDnsRuleAsync();
                 StopTorProcess();
             }).ConfigureAwait(false);
 
@@ -3016,6 +3443,7 @@ public sealed class OnionHopClient : IDisposable
             _activeOptions = null;
             _isConnected = false;
             _isDisconnecting = false;
+            _tunnelMayBeUp = false;
             // A new session gets a fresh verdict, checked as soon as it is up.
             _tunnelCheck = TunnelCheckState.NotApplicable;
             _lastTunnelCheckUtc = DateTime.MinValue;
@@ -3038,6 +3466,17 @@ public sealed class OnionHopClient : IDisposable
                     ? "The kill switch is blocking all internet traffic. Restore it on the Home page or connect again."
                     : "Tor stopped. Traffic is back to normal.";
                 _currentIp = _killSwitchHolding ? "--.--.--.--" : "Resolving...";
+                // The session may have lasted for hours, so ask again from the start.
+                lock (_directIpLock)
+                {
+                    _directIp = DirectIpState.Unknown;
+                }
+            }
+            else
+            {
+                // A connect that failed or was canceled. No lookup follows, so do not leave
+                // "Resolving..." standing.
+                _currentIp = _killSwitchHolding ? "--.--.--.--" : DirectIp.Shown ?? "--.--.--.--";
             }
 
             PublishStatus();
@@ -3049,6 +3488,23 @@ public sealed class OnionHopClient : IDisposable
                 {
                     try
                     {
+                        // Without its administrator helper this client could not end the tunnel or remove
+                        // the rule, and nothing is back to normal.
+                        await Task.WhenAll(tunnelStopped, dnsRuleRemoved).ConfigureAwait(false);
+                        var ruleLeft = await RemoveLeftoverDnsRuleAsync(mayAskForPermission: false).ConfigureAwait(false);
+                        if ((ruleLeft || _tunnelLeft) && !_isConnected && !_isConnecting)
+                        {
+                            if (_tunnelLeft)
+                            {
+                                _statusMessage = TunnelLeftMessage;
+                                RaiseLog(_statusMessage);
+                            }
+
+                            _currentIp = "--.--.--.--";
+                            PublishStatus();
+                            return;
+                        }
+
                         await RefreshIpAsync(updateStatusMessage: false, CancellationToken.None).ConfigureAwait(false);
                     }
                     catch
@@ -3281,6 +3737,11 @@ public sealed class OnionHopClient : IDisposable
             {
                 throw;
             }
+            catch (PinnedExitUnavailableException)
+            {
+                // Another transport does not bring the pinned exit relay back.
+                throw;
+            }
             catch (Exception ex)
             {
                 lastError = ex;
@@ -3438,6 +3899,7 @@ public sealed class OnionHopClient : IDisposable
 
         IReadOnlyList<string>? bridgeLines = null;
         List<string>? normalizedPlugins = null;
+        _bridgesNeedLookups = options.UseTorBridges;
         if (options.UseTorBridges)
         {
             bridgeLines = await _bridgeManager.GetBridgeLinesAsync(options, _ptConfig, RaiseLog, token).ConfigureAwait(false);
@@ -3458,6 +3920,7 @@ public sealed class OnionHopClient : IDisposable
             bridgeLines = await FilterReachableBridgesAsync(bridgeLines, token).ConfigureAwait(false);
 
             bridgeLines = LimitBridgeLinesForLaunch(bridgeLines, RaiseLog);
+            _bridgesNeedLookups = TorBridgeManager.BridgesNeedLookups(bridgeLines);
             BridgesApplied?.Invoke(this, bridgeLines);
 
             // dnstt bridges aren't pluggable transports: spin up a local dnstt-client forwarder for
@@ -3564,8 +4027,62 @@ public sealed class OnionHopClient : IDisposable
             DataDirectory = Path.Combine(_baseDir, "tor-data")
         };
 
+        FailedOutsideTor = true;
         await _torService.StartAsync(config, token).ConfigureAwait(false);
+        FailedOutsideTor = false;
+        if (!string.IsNullOrWhiteSpace(options.ExitNodeFingerprint))
+        {
+            _ = WatchPinnedExitAsync(options, _bootstrapSource, token);
+        }
+
         await _bootstrapSource.Task.ConfigureAwait(false);
+    }
+
+    private static readonly TimeSpan PinnedExitCheckInterval = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// While Tor connects: is the pinned exit relay in its relay list at all? Tor never finishes
+    /// connecting without it, and the attempt used to run into its timeout with a message about a
+    /// stalled download. Ends with the attempt.
+    /// </summary>
+    private async Task WatchPinnedExitAsync(
+        OnionHopConnectOptions options,
+        TaskCompletionSource<bool> bootstrap,
+        CancellationToken token)
+    {
+        var fingerprint = options.ExitNodeFingerprint!;
+        while (!bootstrap.Task.IsCompleted)
+        {
+            TorService.PinnedExitState? state;
+            try
+            {
+                await Task.Delay(PinnedExitCheckInterval, token).ConfigureAwait(false);
+                state = await _torService.TryGetPinnedExitStateAsync(fingerprint, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception)
+            {
+                // The control port is not up yet or did not answer: ask again.
+                continue;
+            }
+
+            if (state is not { } known)
+            {
+                continue;
+            }
+
+            if (known == TorService.PinnedExitState.Usable)
+            {
+                return;
+            }
+
+            bootstrap.TrySetException(new PinnedExitUnavailableException(
+                DescribeUnavailablePinnedExit(fingerprint, known, options.StrictManualExitNodeFingerprint)));
+            return;
+        }
     }
 
     private async Task StartArtiAsync(OnionHopConnectOptions options, CancellationToken token)
@@ -3950,7 +4467,7 @@ public sealed class OnionHopClient : IDisposable
         RaiseLog("StartSingBoxVpnAsync: Starting VPN setup...");
         if (!ShouldPrepareMacPrivilegedTunnel(options))
         {
-            StopSingBoxProcess();
+            _ = StopSingBoxProcess();
         }
 
         var tunCoreMode = NormalizeTunCoreMode(options.TunCoreMode);
@@ -3985,6 +4502,10 @@ public sealed class OnionHopClient : IDisposable
             : config.SingBoxPath;
         var isAdmin = PlatformHelper.IsAdministrator();
         RaiseLog($"StartSingBoxVpnAsync: IsAdmin={isAdmin}, Core={tunCoreMode}, CorePath={selectedCorePath}");
+
+        // From here on a direct lookup can come out of the tunnel (see LookUpDirectIpAsync).
+        _tunnelMayBeUp = true;
+        Interlocked.Increment(ref _tunnelSerial);
 
         if (OperatingSystem.IsWindows() && !isAdmin)
         {
@@ -4129,7 +4650,7 @@ public sealed class OnionHopClient : IDisposable
             DohServerPort = doh.Port,
             DohPath = doh.Path,
             TorAppProcessNames = torOnly ? Array.Empty<string>() : ResolveHybridTorApps(options),
-            BypassAppProcessNames = torOnly ? Array.Empty<string>() : ParseProcessNames(options.HybridBypassApps),
+            BypassAppProcessNames = torOnly ? Array.Empty<string>() : TorLogHelper.ParseProcessNames(options.HybridBypassApps, OperatingSystem.IsWindows(), ResolveHybridTorApps(options)),
             BypassRoutingEntries = WithUpstreamProxyBypass(torOnly ? Array.Empty<string>() : ParseRoutingRules(options.BypassRoutingRules), options),
             BlockRoutingEntries = ParseRoutingRules(options.BlockRoutingRules),
             BypassCountryCodes = torOnly ? Array.Empty<string>() : ParseRoutingRules(options.BypassCountries),
@@ -4146,7 +4667,10 @@ public sealed class OnionHopClient : IDisposable
             // IPv6 address and we already fell back (#81).
             TunDisableIpv6 = options.TunDisableIpv6 || _tunIpv6FallbackApplied,
             ManageOnionResolver = ShouldManageOnionDnsInsideMacTun(options),
-            OnionDnsNameServer = _activeDnsBindAddress
+            OnionDnsNameServer = _activeDnsBindAddress,
+            // With the kill switch on, which does not exist with split tunneling, a tunnel without Tor keeps
+            // blocking after a crash. EndTunnelLeftByCrash then puts the real block in its place.
+            EndsWithOnionHop = OperatingSystem.IsWindows() && PlatformHelper.IsAdministrator() && (!options.KillSwitchEnabled || options.UseHybridRouting)
         };
     }
 
@@ -4243,11 +4767,11 @@ public sealed class OnionHopClient : IDisposable
     }
 
     /// <summary>
-    /// An HTTP client whose requests go through the connected Tor SOCKS port, for the app's own lookups
-    /// of sites that are blocked locally (Onionoo for the country and relay lists). Null while not
-    /// connected. The caller disposes it.
+    /// An HTTP client whose requests go through the connected Tor SOCKS port, for the app's own lookups:
+    /// sites that are blocked locally (Onionoo for the country and relay lists), and the update check,
+    /// which must never go direct. Null while not connected. The caller disposes it.
     /// </summary>
-    public HttpClient? CreateTorHttpClient(TimeSpan timeout)
+    public HttpClient? CreateTorHttpClient(TimeSpan timeout, bool followRedirects = true)
     {
         var socksPort = _activeSocksPort;
         if (!_isConnected || _isDisconnecting || socksPort <= 0)
@@ -4255,7 +4779,7 @@ public sealed class OnionHopClient : IDisposable
             return null;
         }
 
-        return Socks5HttpClient.Create("127.0.0.1", socksPort, timeout);
+        return Socks5HttpClient.Create("127.0.0.1", socksPort, timeout, followRedirects);
     }
 
     /// <summary>
@@ -4417,22 +4941,54 @@ public sealed class OnionHopClient : IDisposable
 
         _ = Task.Run(async () =>
         {
+            var missedAnswers = 0;
             while (!token.IsCancellationRequested)
             {
                 try
                 {
-                    await Task.Delay(3000, token).ConfigureAwait(false);
+                    await Task.Delay(AdminVpnMonitorInterval, token).ConfigureAwait(false);
+                    if (_isConnecting)
+                    {
+                        // Nothing can be torn down yet. The connect is through in a moment, or fails
+                        // and stops this monitor.
+                        continue;
+                    }
+
+                    if (_activeOptions is { } active && !ReferenceEquals(active, options))
+                    {
+                        // Left over from an earlier session, which ended while its tunnel was restarted.
+                        return;
+                    }
+
                     var status = await _adminHelper.GetStatusAsync().ConfigureAwait(false);
+                    if (token.IsCancellationRequested)
+                    {
+                        // The tunnel was stopped on purpose meanwhile.
+                        return;
+                    }
+
                     if (status == null)
                     {
+                        if (_adminHelper.IsConnected && ++missedAnswers < MaxMissedHelperAnswers)
+                        {
+                            RaiseLog("The administrator helper is slow to answer. Waiting for it.");
+                            continue;
+                        }
+
                         RaiseLog("VPN helper unavailable. Disconnecting...");
                         _connectionStatus = "VPN stopped";
                         _statusMessage = "VPN helper unavailable. Disconnecting...";
                         PublishStatus();
-                        await DisconnectAsync().ConfigureAwait(false);
+
+                        // The tunnel ends with its helper, or runs on with nobody watching it. Only a new
+                        // helper can raise the block, which brings up another permission prompt.
+                        _adminHelper.DropConnection();
+                        await TripKillSwitchIfEnabledAsync("the administrator helper stopped").ConfigureAwait(false);
+                        await DisconnectAsync(force: true).ConfigureAwait(false);
                         return;
                     }
 
+                    missedAnswers = 0;
                     var logLines = await _adminHelper.DrainLogsAsync().ConfigureAwait(false);
                     foreach (var logLine in logLines)
                     {
@@ -4455,7 +5011,7 @@ public sealed class OnionHopClient : IDisposable
                     // Rebuild it IPv4-only and carry on instead of tearing the connection down (#81):
                     // Tor is already up at this point, so this recovers the session rather than
                     // making the user reconnect.
-                    if (await TryRestartTunnelWithoutIpv6Async(options, token).ConfigureAwait(false))
+                    if (await TryRestartTunnelWithoutIpv6Async(options).ConfigureAwait(false))
                     {
                         await LiftKillSwitchAfterRecoveryAsync().ConfigureAwait(false);
                         continue;
@@ -4468,7 +5024,7 @@ public sealed class OnionHopClient : IDisposable
                     await DisconnectAsync(force: true).ConfigureAwait(false);
                     return;
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
                     return;
                 }
@@ -4486,9 +5042,9 @@ public sealed class OnionHopClient : IDisposable
     /// adapter even though IPv6 works fine on their normal adapters, so keying off "is IPv6 enabled"
     /// is not enough: what matters is that the assignment actually failed. Only ever retried once,
     /// and an IPv4-only tunnel loses nothing that was working, since the IPv6 half never came up.
-    /// Returns true when the tunnel was restarted and the caller should keep monitoring.
+    /// Returns true when the tunnel was restarted. The helper's tunnel then has a new monitor, too.
     /// </summary>
-    private async Task<bool> TryRestartTunnelWithoutIpv6Async(OnionHopConnectOptions options, CancellationToken token)
+    private async Task<bool> TryRestartTunnelWithoutIpv6Async(OnionHopConnectOptions options)
     {
         if (!_sawTunIpv6AddressFailure || _tunIpv6FallbackApplied || _isDisconnecting || !_isConnected)
         {
@@ -4500,14 +5056,26 @@ public sealed class OnionHopClient : IDisposable
         RaiseLog("The tunnel could not be given an IPv6 address on this system, which stopped it. " +
                  "Rebuilding the tunnel without IPv6 and retrying.");
 
+        // A token of its own: starting a tunnel first stops the old one, which cancels the monitor
+        // that waits here for the restart. With the monitor's token the restart canceled itself.
+        var restart = new CancellationTokenSource();
+        _tunnelRestartCts = restart;
         try
         {
-            await StartSingBoxVpnAsync(options, token).ConfigureAwait(false);
+            await StartSingBoxVpnAsync(options, restart.Token).ConfigureAwait(false);
+            restart.Token.ThrowIfCancellationRequested();
             RaiseLog("Tunnel restarted without IPv6.");
             return true;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (restart.IsCancellationRequested)
         {
+            // The session ended meanwhile. A tunnel that still came up has no Tor behind it and would
+            // block everything. A new session has its own options and replaces the tunnel itself.
+            if (_activeOptions == null || ReferenceEquals(_activeOptions, options))
+            {
+                _ = StopSingBoxProcess();
+            }
+
             throw;
         }
         catch (Exception ex)
@@ -4564,14 +5132,13 @@ public sealed class OnionHopClient : IDisposable
         }
     }
 
-    private void OnTorDataReceived(object? sender, DataReceivedEventArgs e)
+    private void OnTorDataReceived(object? sender, string line)
     {
-        if (string.IsNullOrWhiteSpace(e.Data))
+        if (string.IsNullOrWhiteSpace(line))
         {
             return;
         }
 
-        var line = e.Data;
         if (line.Contains("Bootstrapped", StringComparison.OrdinalIgnoreCase))
         {
             var percent = ExtractProgress(line);
@@ -4840,7 +5407,7 @@ public sealed class OnionHopClient : IDisposable
                     // Windows would not assign it an IPv6 address, rebuild it IPv4-only rather than
                     // dropping a connection whose Tor side is already up (#81).
                     if (_activeOptions is { } activeOptions
-                        && await TryRestartTunnelWithoutIpv6Async(activeOptions, CancellationToken.None).ConfigureAwait(false))
+                        && await TryRestartTunnelWithoutIpv6Async(activeOptions).ConfigureAwait(false))
                     {
                         await LiftKillSwitchAfterRecoveryAsync().ConfigureAwait(false);
                         return;
@@ -4858,7 +5425,7 @@ public sealed class OnionHopClient : IDisposable
         }
     }
 
-    private void StopSingBoxProcess()
+    private Task StopSingBoxProcess()
     {
         _adminVpnMonitorCts?.Cancel();
         _adminVpnMonitorCts = null;
@@ -4873,18 +5440,26 @@ public sealed class OnionHopClient : IDisposable
 
             _macNetworkExtensionActive = false;
             _singBoxLogProcessor.ClearRecentLines();
-            return;
+            return Task.CompletedTask;
         }
 
         if (OperatingSystem.IsWindows() && !WindowsAdmin.IsAdministrator())
         {
-            _ = Task.Run(async () => await _adminHelper.StopVpnIfAvailableAsync().ConfigureAwait(false));
+            var hadTunnel = _tunnelMayBeUp;
             _singBoxLogProcessor.ClearRecentLines();
-            return;
+            return Task.Run(async () =>
+            {
+                var stopped = await _adminHelper.StopVpnIfAvailableAsync(alsoLeftover: hadTunnel).ConfigureAwait(false);
+                if (hadTunnel)
+                {
+                    _tunnelLeft = !stopped;
+                }
+            });
         }
 
         _vpnService.Stop();
         _singBoxLogProcessor.ClearRecentLines();
+        return Task.CompletedTask;
     }
 
     private void StopTorProcess()
@@ -5034,6 +5609,60 @@ public sealed class OnionHopClient : IDisposable
             && !isTunMode
             && UsesSystemProxyScope(options)
             && options.ApplySystemProxyOnConnect;
+    }
+
+    /// <summary>
+    /// <see cref="ShouldRouteAllSystemDnsOverTor"/> for the running session. A bridge that is found by its
+    /// name must not depend on it: once it has to connect again, the lookup would go to the Tor that waits
+    /// for this bridge, and no program would find a name any more. The lines Tor got decide, not the
+    /// chosen type: a list of the user's own can have anything in it.
+    /// </summary>
+    private bool ShouldRouteAllDnsNow(OnionHopConnectOptions options)
+    {
+        if (!ShouldRouteAllSystemDnsOverTor(options, IsTunMode(options)))
+        {
+            return false;
+        }
+
+        if (_bridgesNeedLookups)
+        {
+            RaiseLog("DNS leak protection: the bridges of this connection are found by their names, so only .onion lookups go to Tor and all others to your network's DNS. " +
+                     DescribeLookupsOfBrowsers(options, OperatingSystem.IsWindows()));
+        }
+
+        return !_bridgesNeedLookups;
+    }
+
+    /// <summary>
+    /// What is left of DNS leak protection in a session without the rule for all lookups. Chrome and Edge take
+    /// a SOCKS proxy in the Windows settings for SOCKS4, which is given addresses and no names. The HTTP proxy
+    /// of the other proxy behavior gets the names, and so do the SOCKS settings of macOS and Linux.
+    /// </summary>
+    internal static string DescribeLookupsOfBrowsers(OnionHopConnectOptions options, bool isWindows) =>
+        isWindows && UsesSocksOnlySystemProxyScope(options) && options.ApplySystemProxyOnConnect
+            ? "WARNING: with the proxy behavior \"System proxy (SOCKS browser/.onion)\", Chrome and Edge look up names themselves, so your provider sees which websites you open. " +
+              "Choose \"System proxy (all apps)\" in Settings to prevent that."
+            : "Apps that send host names through OnionHop's proxy still have them resolved by Tor.";
+
+    /// <summary>
+    /// Arti and ArtiHop answer no DNS queries, only classic Tor opens a port for them. A rule that sends
+    /// the system's lookups to that port would leave every program outside the proxy without DNS, so a
+    /// session with these engines sets none, and needs no administrator rights for it.
+    /// </summary>
+    public static OnionHopConnectOptions WithoutUnansweredDns(OnionHopConnectOptions options, Action<string> log)
+    {
+        var isArtiHop = string.Equals(options.TorEngineMode, OnionHopConnectOptions.TorEngineArtiHop, StringComparison.OrdinalIgnoreCase);
+        var isArti = string.Equals(options.TorEngineMode, OnionHopConnectOptions.TorEngineArti, StringComparison.OrdinalIgnoreCase);
+        if (!options.OnionDnsProxyEnabled || !(isArti || isArtiHop) || RequiresClassicTorEngine(options))
+        {
+            return options;
+        }
+
+        log(IsTunMode(options)
+            ? "The tunnel sends DNS through Tor itself, so this session leaves the system's DNS settings alone."
+            : $"DNS leak protection needs the Classic engine: {(isArtiHop ? "ArtiHop" : "Arti")} answers no DNS queries. This session leaves the system's DNS alone. " +
+              DescribeLookupsOfBrowsers(options, OperatingSystem.IsWindows()));
+        return options with { OnionDnsProxyEnabled = false, FullDnsOverTor = false };
     }
 
     private static bool UsesSocksOnlySystemProxyScope(OnionHopConnectOptions options)
@@ -5214,6 +5843,20 @@ public sealed class OnionHopClient : IDisposable
         return strict
             ? message + " \"Strict manual exit fingerprint\" is on: if that relay is offline or blocked, nothing connects. Clear the field to let Tor choose."
             : message + " If that relay is unavailable, Tor uses another one.";
+    }
+
+    /// <summary>
+    /// Why a pinned exit relay stops the connect, and what to do. Together with "Connect failed: " it
+    /// has to fit the 140 characters of the Latest activity line on Home.
+    /// </summary>
+    internal static string DescribeUnavailablePinnedExit(string fingerprint, TorService.PinnedExitState state, bool strict)
+    {
+        var name = fingerprint.Trim().TrimStart('$');
+        var shown = name.Length > 8 ? name[..8] + "..." : name;
+        var what = state == TorService.PinnedExitState.NotAnExit ? "is not an exit relay" : "is offline or gone";
+        return strict
+            ? $"The exit relay you pinned ({shown}) {what}. Clear or change it under Settings, Advanced, to connect again."
+            : $"The exit relay you pinned ({shown}) {what}, so Tor uses another one.";
     }
 
     /// <summary>

@@ -23,7 +23,7 @@ namespace OnionHopV3.Core.Services;
 
 internal sealed class VpnService : IDisposable
 {
-    private const string TunInterfaceName = "OnionHop";
+    internal const string TunInterfaceName = "OnionHop";
     private const string RouteHalfDefaultA = "0.0.0.0";
     private const string RouteHalfDefaultB = "128.0.0.0";
     private const string XrayPreferredTunAddress = "172.19.0.1";
@@ -184,6 +184,11 @@ internal sealed class VpnService : IDisposable
                 throw new InvalidOperationException($"Unable to launch {launch.VpnCoreLabel}.");
             }
 
+            if (config.EndsWithOnionHop)
+            {
+                Platform.Windows.WindowsChildProcessJob.Track(_process);
+            }
+
             config.ProcessStarted?.Invoke(_process);
 
             _process.BeginOutputReadLine();
@@ -325,6 +330,49 @@ internal sealed class VpnService : IDisposable
         _lastExitCode = null;
         await LaunchPrivilegedTunnelAsync(launch, config, token).ConfigureAwait(false);
     }
+
+    /// <summary>Ends a core that ran on after the helper that had started it crashed.</summary>
+    public void StopLeftoverCore()
+    {
+        if (_process == null)
+        {
+            KillStaleVpnCores();
+        }
+    }
+
+    /// <summary>
+    /// The cores from <paramref name="folder"/>, OnionHop's own, that run on although the OnionHop that had
+    /// started them is gone. Needs administrator rights; those of other programs are not in the list.
+    /// </summary>
+    internal static IReadOnlyList<Process> FindLeftoverCores(string folder)
+    {
+        var found = new List<Process>();
+        foreach (var id in WindowsLeftoverTunnel.FindCores())
+        {
+            Process? process = null;
+            try
+            {
+                process = Process.GetProcessById(id);
+                if (IsInFolder(process.MainModule?.FileName, folder))
+                {
+                    found.Add(process);
+                    continue;
+                }
+            }
+            catch
+            {
+                // It has just ended, or it is not ours to look at.
+            }
+
+            process?.Dispose();
+        }
+
+        return found;
+    }
+
+    internal static bool IsInFolder(string? file, string folder) =>
+        file != null && Path.GetFullPath(file).StartsWith(
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder)) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
 
     public void Stop()
     {
@@ -2424,6 +2472,14 @@ internal sealed class VpnLaunchConfig
     public IReadOnlyList<string> BlockSiteCategories { get; init; } = Array.Empty<string>();
     public bool ManageOnionResolver { get; init; }
     public string? OnionDnsNameServer { get; init; }
+
+    /// <summary>
+    /// Windows ends the tunnel together with the OnionHop that started it, however that ends. For an
+    /// OnionHop with administrator rights only: Tor ends with it, too, so nothing would get through. A
+    /// tunnel of the helper must outlive the helper, because Tor belongs to the app and is still there.
+    /// </summary>
+    [JsonIgnore]
+    public bool EndsWithOnionHop { get; init; }
     [JsonIgnore]
     public Action<Process>? ProcessStarted { get; init; }
 }

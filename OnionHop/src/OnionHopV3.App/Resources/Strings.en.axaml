@@ -24,6 +24,7 @@
   <x:String x:Key="Scanner.Stop">Stop</x:String>
   <x:String x:Key="Scanner.Export">Export Working</x:String>
   <x:String x:Key="Scanner.ApplyAsCustom">Use Working as Bridges</x:String>
+  <x:String x:Key="Scanner.AppliedAndKept">The working bridges are now your own list. The ones you had before are in the Saved tab.</x:String>
   <x:String x:Key="Scanner.ColType">Bridge Type</x:String>
   <x:String x:Key="Scanner.ColHost">Host</x:String>
   <x:String x:Key="Scanner.ColPort">Port</x:String>
@@ -72,6 +73,7 @@
   <x:String x:Key="Saved.Title">Saved bridges &amp; SNI</x:String>
   <x:String x:Key="Saved.Subtitle">Your library of saved bridges and SNI hosts. Apply one to use it, or relabel and remove entries.</x:String>
   <x:String x:Key="Saved.Clear">Clear all</x:String>
+  <x:String x:Key="Saved.ClearQuestion">Delete everything saved here? This cannot be undone.</x:String>
   <x:String x:Key="Saved.ColType">Type</x:String>
   <x:String x:Key="Saved.ColLine">Bridge / SNI</x:String>
   <x:String x:Key="Saved.ColLabel">Label</x:String>
@@ -105,7 +107,7 @@
   <x:String x:Key="Home.BridgeDataLastUpdateUnknown">Bridge data has not been updated yet.</x:String>
   <x:String x:Key="Home.BridgeDataLastUpdateValue">Bridge data last updated {0}.</x:String>
   <x:String x:Key="Home.SmartConnect">Smart Connect (recommended)</x:String>
-  <x:String x:Key="Home.SmartConnectHint">Automatically picks the best Tor connection strategy for your network and country profile. When enabled, bridge/censorship settings may be overridden.</x:String>
+  <x:String x:Key="Home.SmartConnectHint">Finds a way into Tor that works on your network. With bridges on, the type you picked is tried first, then others if it does not work. The exit you picked is kept.</x:String>
   <x:String x:Key="Home.Mode">Mode</x:String>
   <x:String x:Key="Home.ModeProxy">Proxy Mode</x:String>
   <x:String x:Key="Home.ModeTun">TUN/VPN Mode</x:String>
@@ -370,6 +372,9 @@
   <x:String x:Key="Status.CancelingConnect">Canceling connection attempt...</x:String>
   <x:String x:Key="Status.DefaultsRestored">Default settings restored.</x:String>
   <x:String x:Key="Status.CheckingComponents">Checking components...</x:String>
+  <x:String x:Key="Status.DnsRuleLeft">A DNS rule left by an earlier session keeps programs from finding websites. Press Connect and allow the Windows permission prompt, and OnionHop removes it.</x:String>
+  <x:String x:Key="Status.DnsRuleRemoved">Removed a DNS rule that an earlier session had left behind. Name lookups work again.</x:String>
+  <x:String x:Key="Status.TunnelLeft">The administrator helper stopped, and its tunnel may still be running. If no website opens, press Connect and allow the Windows permission prompt, and OnionHop ends it.</x:String>
 
   <!-- Tray -->
   <x:String x:Key="Tray.Tooltip">OnionHop V3</x:String>
@@ -418,6 +423,10 @@
   <x:String x:Key="Home.DetailKillSwitch">The connection dropped unexpectedly, so all internet traffic is blocked to keep it from leaving without Tor. Restore internet to use your normal connection, or connect again.</x:String>
   <x:String x:Key="Home.RestoreInternet">Restore internet</x:String>
   <x:String x:Key="Home.LatestActivity">Latest</x:String>
+  <x:String x:Key="Home.NewVersionTitle">OnionHop {0} is out</x:String>
+  <x:String x:Key="Home.NewVersionBody">You have version {0}. The download page opens in your browser.</x:String>
+  <x:String x:Key="Home.NewVersionOpen">Open download page</x:String>
+  <x:String x:Key="Home.NewVersionHide">Hide this version</x:String>
   <x:String x:Key="Home.ViewLogs">View logs</x:String>
   <x:String x:Key="Home.ConnectionSection">Connection</x:String>
   <x:String x:Key="Home.MoreSettings">More settings</x:String>
@@ -444,7 +453,7 @@
   <x:String x:Key="Settings.AutoConnectHint">Start the app ready to connect without extra clicks.</x:String>
   <x:String x:Key="Settings.AutoStartHint">Control whether OnionHop launches with your desktop session.</x:String>
   <x:String x:Key="Settings.MinimizeToTrayHint">Closing the window keeps OnionHop alive in the tray/menu bar.</x:String>
-  <x:String x:Key="Settings.AutoUpdateHint">Checks GitHub release metadata and surfaces newer builds.</x:String>
+  <x:String x:Key="Settings.AutoUpdateHint">While you are connected, OnionHop asks GitHub through Tor once a day and tells you on Home when there is a new version. It installs nothing by itself. If you cannot connect, the About page shows new versions too, but it then asks GitHub directly.</x:String>
   <x:String x:Key="Settings.DiscordStatusHint">Optional rich presence. No traffic or browsing content is shared.</x:String>
   <x:String x:Key="Settings.AppearanceModeHint">Follow your system setting, or always use light or dark.</x:String>
   <x:String x:Key="Settings.AccentColor">Accent color</x:String>
@@ -461,7 +470,7 @@
   <x:String x:Key="Settings.BlockLanAccess">Block LAN access</x:String>
   <x:String x:Key="Settings.BlockLanAccessHint">Keeps local proxy listeners off your LAN by default.</x:String>
   <x:String x:Key="Settings.DnsLeakProtection">DNS leak protection</x:String>
-  <x:String x:Key="Settings.DnsLeakProtectionHint">Forces all DNS through Tor so normal lookups can't leak to your ISP. In Proxy Mode this needs admin (Windows); TUN/VPN Mode always routes DNS through Tor. Note: does not stop WebRTC/UDP IP leaks — use TUN/VPN Mode for that.</x:String>
+  <x:String x:Key="Settings.DnsLeakProtectionHint">Forces all DNS through Tor so normal lookups can't leak to your ISP. In Proxy Mode this needs admin (Windows); TUN/VPN Mode always routes DNS through Tor. In Proxy Mode it has no effect with Arti, ArtiHop or webtunnel, Snowflake, meek, conjure and dnstt bridges. Note: does not stop WebRTC/UDP IP leaks; use TUN/VPN Mode for that.</x:String>
   <x:String x:Key="Settings.TorOnlyMode">Tor-only mode</x:String>
   <x:String x:Key="Settings.TorOnlyModeHint">Blocks every connection that does not go through Tor, also while OnionHop is disconnected or closed and after a restart, until you turn it off here. Only Tor and OnionHop itself reach the internet, devices on your local network stay reachable, and split tunneling and routes that bypass Tor are not used. It uses Windows Firewall, turns off other programs' outbound exceptions while on, and needs administrator rights.</x:String>
   <x:String x:Key="Settings.TorOnlyModeOnStatus">On: only Tor can reach the internet, connected or not.</x:String>
@@ -471,7 +480,7 @@
   <x:String x:Key="Settings.ClipboardProtectionHint">Clears OnionHop-copied values after a short delay if the clipboard was not changed.</x:String>
   <x:String x:Key="Settings.PersistentHelper">Keep admin helper running</x:String>
   <x:String x:Key="Settings.PersistentHelperHint">Installs a background helper that starts at login so TUN/VPN mode doesn't ask for administrator permission every time you connect. Off by default; when off, OnionHop adds no startup task.</x:String>
-  <x:String x:Key="Settings.ResetDescription">Restore settings defaults and clear current session counters.</x:String>
+  <x:String x:Key="Settings.ResetDescription">Restore settings defaults and clear current session counters. Your own bridges are kept in the scanner's Saved tab.</x:String>
   <x:String x:Key="Settings.TorEngineSection">Tor engine</x:String>
   <x:String x:Key="Settings.TorEngine">Runtime preference</x:String>
   <x:String x:Key="Settings.TorEngineAutomatic">Automatic (recommended)</x:String>
@@ -589,9 +598,4 @@
   <x:String x:Key="Status.ProtectionOffDetail">Traffic is currently using your normal network path.</x:String>
   <x:String x:Key="Status.EngineClassicDetail">Classic runtime is active today.</x:String>
   <x:String x:Key="Status.EngineAutomaticDetail">Automatic currently resolves to the classic runtime.</x:String>
-  <x:String x:Key="Status.UpdateChecksOff">Update checks disabled</x:String>
-  <x:String x:Key="Status.UpdateChecking">Checking for updates</x:String>
-  <x:String x:Key="Status.UpdateUnknown">Update status unavailable</x:String>
-  <x:String x:Key="Status.UpdateAvailable">Update available: {0}</x:String>
-  <x:String x:Key="Status.UpdateCurrent">Up to date</x:String>
 </ResourceDictionary>

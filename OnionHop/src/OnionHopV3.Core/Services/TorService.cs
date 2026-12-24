@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -29,7 +30,7 @@ internal sealed class TorService : IDisposable
         _log = log ?? throw new ArgumentNullException(nameof(log));
     }
 
-    public event DataReceivedEventHandler? OutputReceived;
+    public event EventHandler<string>? OutputReceived;
     public event EventHandler? Exited;
 
     public bool IsRunning => _process != null && !_process.HasExited;
@@ -483,6 +484,105 @@ internal sealed class TorService : IDisposable
         }
 
         return result;
+    }
+
+    /// <summary>What tor's relay list says about the relay pinned as exit.</summary>
+    internal enum PinnedExitState
+    {
+        Usable,
+        NotListed,
+        NotAnExit
+    }
+
+    /// <summary>
+    /// Asks tor for a relay's entry in its current relay list. Null while tor has no valid list yet or
+    /// the control port does not answer. An expired list from an earlier session does not count: the
+    /// relay may be back since.
+    /// </summary>
+    public async Task<PinnedExitState?> TryGetPinnedExitStateAsync(string fingerprint, CancellationToken token)
+    {
+        var port = await GetControlPortAsync(token);
+        if (!port.HasValue)
+        {
+            return null;
+        }
+
+        var cookie = await GetControlCookieHexAsync(token);
+        if (string.IsNullOrWhiteSpace(cookie))
+        {
+            return null;
+        }
+
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port.Value, token);
+
+        await using var stream = client.GetStream();
+        using var reader = new StreamReader(stream, Encoding.ASCII);
+        using var writer = new StreamWriter(stream, Encoding.ASCII)
+        {
+            NewLine = "\r\n",
+            AutoFlush = true
+        };
+
+        await writer.WriteLineAsync($"AUTHENTICATE {cookie}");
+        var authResponse = await ReadControlResponseAsync(reader).WaitAsync(token);
+        if (!authResponse.StartsWith("250", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        // Two requests: with one unknown key in it, tor answers a GETINFO with the error only.
+        await writer.WriteLineAsync("GETINFO consensus/valid-until");
+        var validUntil = await ReadControlResponseAsync(reader).WaitAsync(token);
+        await writer.WriteLineAsync($"GETINFO ns/id/{fingerprint.Trim().TrimStart('$')}");
+        var relay = await ReadControlResponseAsync(reader).WaitAsync(token);
+        await writer.WriteLineAsync("QUIT");
+
+        return ParsePinnedExitState(validUntil, relay, DateTime.UtcNow);
+    }
+
+    // "250-consensus/valid-until=2026-12-24 15:00:00", then either "552 Unrecognized key ..." for a
+    // relay that is not listed, or its entry, whose "s" line holds the flags. Internal for tests.
+    internal static PinnedExitState? ParsePinnedExitState(string validUntilResponse, string relayResponse, DateTime utcNow)
+    {
+        const string key = "consensus/valid-until=";
+        var at = validUntilResponse.IndexOf(key, StringComparison.Ordinal);
+        if (at < 0)
+        {
+            return null;
+        }
+
+        var value = validUntilResponse[(at + key.Length)..].Split('\n')[0].Trim().Trim('"');
+        if (!DateTime.TryParseExact(
+                value,
+                "yyyy-MM-dd HH:mm:ss",
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out var validUntil) ||
+            validUntil <= utcNow)
+        {
+            return null;
+        }
+
+        if (relayResponse.StartsWith("552", StringComparison.Ordinal))
+        {
+            return PinnedExitState.NotListed;
+        }
+
+        foreach (var rawLine in relayResponse.Split('\n'))
+        {
+            var line = rawLine.Trim();
+            if (line.StartsWith("s ", StringComparison.Ordinal))
+            {
+                // Tor never leaves through a relay with the BadExit flag, even if it has the Exit flag too.
+                var flags = line.Split(' ');
+                return Array.IndexOf(flags, "Exit") >= 0 && Array.IndexOf(flags, "BadExit") < 0
+                    ? PinnedExitState.Usable
+                    : PinnedExitState.NotAnExit;
+            }
+        }
+
+        return null;
     }
 
     public void Stop()
@@ -1020,13 +1120,14 @@ internal sealed class TorService : IDisposable
             return QuoteForLog(parts.Length > 1 ? $"{parts[0]} ***" : parts[0]);
         }
 
-        var kept = parts.Length switch
+        // With a typing error in the line, the first two words can be anything, the fingerprint too.
+        var transport = parts[0].Length <= 20 && parts[0].All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-') ? parts[0] : "***";
+        if (parts.Length < 2 || !LooksLikeEndpoint(parts[1]))
         {
-            >= 3 => $"{parts[0]} {parts[1]} ***",
-            2 => $"{parts[0]} {parts[1]}",
-            _ => $"{parts[0]} ***"
-        };
-        return QuoteForLog(kept);
+            return QuoteForLog($"{transport} ***");
+        }
+
+        return QuoteForLog(parts.Length > 2 ? $"{transport} {parts[1]} ***" : $"{transport} {parts[1]}");
     }
 
     /// <summary>"1.2.3.4:443" or "[2001:db8::1]:443": the first token of a vanilla bridge line.</summary>
@@ -1097,18 +1198,23 @@ internal sealed class TorService : IDisposable
 
     private void HandleOutput(object sender, DataReceivedEventArgs e)
     {
-        if (!string.IsNullOrEmpty(e.Data))
+        if (string.IsNullOrEmpty(e.Data))
         {
-            lock (_recentOutputLines)
-            {
-                if (_recentOutputLines.Count >= RecentOutputCapacity)
-                {
-                    _recentOutputLines.Dequeue();
-                }
-                _recentOutputLines.Enqueue(e.Data);
-            }
+            return;
         }
-        OutputReceived?.Invoke(sender, e);
+
+        var line = TorLogHelper.RedactBridgeSecrets(e.Data);
+        lock (_recentOutputLines)
+        {
+            if (_recentOutputLines.Count >= RecentOutputCapacity)
+            {
+                _recentOutputLines.Dequeue();
+            }
+
+            _recentOutputLines.Enqueue(line);
+        }
+
+        OutputReceived?.Invoke(sender, line);
     }
 
     private string EnsureWritableDataDirectory(string path)

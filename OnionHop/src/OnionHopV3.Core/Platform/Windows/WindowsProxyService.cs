@@ -1,4 +1,8 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
@@ -75,7 +79,9 @@ internal sealed class WindowsProxyService : IProxyService
             return;
         }
 
-        key.SetValue("ProxyEnable", _previousProxyEnabled ?? 0, RegistryValueKind.DWord);
+        // The setting from before may be the proxy of another OnionHop, which has ended since.
+        var enable = IsDeadOnionHopProxy(_previousProxy) ? 0 : _previousProxyEnabled ?? 0;
+        key.SetValue("ProxyEnable", enable, RegistryValueKind.DWord);
         if (_previousProxy is not null)
         {
             key.SetValue("ProxyServer", _previousProxy, RegistryValueKind.String);
@@ -163,6 +169,12 @@ internal sealed class WindowsProxyService : IProxyService
                 return false;
             }
 
+            if (enabled && !IsDeadOnionHopProxy(server))
+            {
+                // Another OnionHop connected after this one, and its proxy leads to Tor as well.
+                return false;
+            }
+
             // Either it was switched off under us, or it is our own shape with a previous session's
             // ports. Both mean traffic is leaving direct right now, so put it back.
             key.SetValue("ProxyServer", expected, RegistryValueKind.String);
@@ -244,6 +256,17 @@ internal sealed class WindowsProxyService : IProxyService
                    @"^http=127\.0\.0\.1:(\d{1,5});https=127\.0\.0\.1:\1;socks=127\.0\.0\.1:\d{1,5}$",
                    System.Text.RegularExpressions.RegexOptions.IgnoreCase);
     }
+
+    /// <summary>
+    /// True when something listens on a port of this proxy: another OnionHop, the command line version
+    /// say, may be running and own it.
+    /// </summary>
+    internal static bool IsAlive(string proxy, IEnumerable<IPEndPoint> tcpListeners) =>
+        tcpListeners.Any(listener => System.Text.RegularExpressions.Regex.IsMatch(proxy, $@":{listener.Port}\b"));
+
+    /// <summary>True for a proxy that an OnionHop set and that has no Tor behind it any more.</summary>
+    internal static bool IsDeadOnionHopProxy(string? proxy) =>
+        IsOnionHopProxyValue(proxy) && !IsAlive(proxy!, IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners());
 
     [DllImport("wininet.dll", SetLastError = true)]
     private static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
